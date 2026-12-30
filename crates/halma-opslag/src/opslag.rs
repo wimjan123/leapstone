@@ -13,6 +13,11 @@ use crate::klok::Klok;
 use crate::woordfilter;
 use crate::p;
 
+mod samenvatting;
+use samenvatting::*;
+
+const SAMENVATTING: &str = include_str!("opslag/samenvatting.sql");
+
 pub const MIGRATIES: &[&str] = &[
     "CREATE TABLE speler (
         id INTEGER PRIMARY KEY,
@@ -218,6 +223,7 @@ pub const MIGRATIES: &[&str] = &[
     ALTER TABLE potje ADD COLUMN bewaarde_nummer INTEGER;
     ALTER TABLE zet ADD COLUMN sprongen INTEGER;
     CREATE INDEX rapport_melder ON rapport(melder_id, gesloten);",
+    SAMENVATTING,
 ];
 
 /// De Rating waarmee elke Speler begint.
@@ -483,6 +489,8 @@ pub struct StandSpeler {
 
 #[derive(Debug, Serialize, Clone, PartialEq)]
 pub struct LaatsteZet {
+    #[serde(skip)]
+    sprongen: u32,
     pub nummer: u32,
     /// Plek van de Speler, vanaf 1.
     pub plek: u32,
@@ -495,6 +503,9 @@ pub struct LaatsteZet {
 /// De stand van een online Potje. Dit is ook het bericht op de live verbinding.
 #[derive(Debug, Serialize, Clone, PartialEq)]
 pub struct Stand {
+    /// Voor de laatste Zet, ook als de live verbinding eerder is dan het HTTP-antwoord.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prestatie_mogelijk: Option<bool>,
     pub potje_id: i64,
     pub uitnodiging: String,
     pub bord: String,
@@ -786,6 +797,9 @@ impl<D: Db> Opslag<D> {
         for (i, sql) in MIGRATIES.iter().enumerate().skip(versie as usize) {
             db.transactie(|| {
                 db.script(sql)?;
+                if *sql == SAMENVATTING {
+                    vul_samenvattingen(&db)?;
+                }
                 db.zet_schema_versie((i + 1) as i64)
             })?;
         }
@@ -873,14 +887,16 @@ impl<D: Db> Opslag<D> {
         let nu = self.klok.nu_ms();
         let db = &self.db;
         db.transactie(|| {
-            let potjes = db.rijen("SELECT potje_id, plek FROM potje_speler WHERE speler_id = ?1", p![speler_id])?;
+            let potjes = db.rijen(
+                "SELECT ps.potje_id, ps.plek FROM potje_speler ps JOIN potje p ON p.id = ps.potje_id
+                 WHERE ps.speler_id = ?1 AND p.afgelopen = 0", p![speler_id],
+            )?;
             let mut standen = Vec::new();
             for r in potjes {
                 let (potje_id, plek) = (r.i64(0)?, r.u32(1)?);
                 let info = potje_info(db, potje_id)?;
                 if info.vol {
                     let Afgespeeld { mut game, versie, .. } = speel_af(db, &info)?;
-                    // Een afgelopen Potje blijft zo staan, ook voor de winnaar (die staat nog op Playing).
                     if !game.is_over() && game.player_state(plek as usize) == Some(PlayerState::Playing) {
                         game.resign(plek as usize).map_err(zet_fout)?;
                         standen.push(bewaar_zet(db, info, &game, versie + 1, plek, (-1, -1, "opgeven", 0), nu)?);
@@ -908,6 +924,8 @@ impl<D: Db> Opslag<D> {
             db.voer_uit("DELETE FROM vriendverzoek WHERE van_id = ?1 OR naar_id = ?1", p![speler_id])?;
             db.voer_uit("DELETE FROM uitdaging WHERE van_id = ?1 OR naar_id = ?1", p![speler_id])?;
             db.voer_uit("DELETE FROM puzzeldag WHERE speler_id = ?1", p![speler_id])?;
+            db.voer_uit("DELETE FROM speler_prestatie WHERE speler_id = ?1", p![speler_id])?;
+            db.voer_uit("DELETE FROM eerste_potje_samen WHERE speler_id = ?1", p![speler_id])?;
             db.voer_uit("DELETE FROM push_abonnement WHERE speler_id = ?1", p![speler_id])?;
             db.voer_uit("DELETE FROM apns_token WHERE speler_id = ?1", p![speler_id])?;
             // De hashes krijgen een waarde die nooit een echte hash is, dus geen sleutel of Herstelcode past er nog op.
@@ -1000,7 +1018,7 @@ impl<D: Db> Opslag<D> {
                 voeg_potje_vrienden_toe(db, potje_id, speler_id, nu)?;
                 // Het Potje is vol: de eerste beurt begint nu.
                 if bezet + 1 >= aantal {
-                    db.voer_uit("UPDATE potje SET gestart_ms = ?2 WHERE id = ?1", p![potje_id, nu])?;
+                    start_potje(db, potje_id, nu)?;
                 }
             }
             Ok(potje_id)
@@ -1079,138 +1097,106 @@ impl<D: Db> Opslag<D> {
             .collect()
     }
 
-    /// Alle Potjes van deze Speler, het laatst gebruikte eerst. Elk Potje wordt opnieuw afgespeeld.
+    /// Alle Potjes van deze Speler met de huidige namen en Ratings, het laatst gebruikte eerst.
     pub fn mijn_potjes(&self, speler_id: i64) -> Result<Vec<MijnPotje>, Fout> {
-        let nu = self.klok.nu_ms();
         let rijen = self.db.rijen(
-            "SELECT p.id, ps.plek, COALESCE((SELECT MAX(z.tijd) FROM zet z WHERE z.potje_id = p.id), p.aangemaakt)
-             FROM potje_speler ps JOIN potje p ON p.id = ps.potje_id
-             WHERE ps.speler_id = ?1 AND p.zoek_tot_ms IS NULL",
+            "SELECT p.id, ik.plek, COALESCE(p.laatste_activiteit_s, p.aangemaakt) AS activiteit, p.snel,
+                    p.uitnodiging, p.bord, p.aantal_spelers, p.denktijd_s, p.aan_de_beurt_plek,
+                    p.afgelopen, p.winnaar_plek, ps.plek, s.id, s.spelersnaam, s.computer, s.rating
+             FROM potje_speler ik JOIN potje p ON p.id = ik.potje_id
+             JOIN potje_speler ps ON ps.potje_id = p.id JOIN speler s ON s.id = ps.speler_id
+             WHERE ik.speler_id = ?1 AND p.zoek_tot_ms IS NULL
+             ORDER BY activiteit DESC, p.id DESC, ps.plek",
             p![speler_id],
         )?;
-        let mut lijst = Vec::with_capacity(rijen.len());
+        let mut lijst: Vec<MijnPotje> = Vec::new();
         for r in rijen {
-            let (potje_id, plek, laatste_activiteit) = (r.i64(0)?, r.u32(1)?, r.i64(2)?);
-            let s = stand_van(&self.db, potje_id, nu)?;
-            lijst.push(MijnPotje {
-                potje_id,
-                uitnodiging: s.uitnodiging,
-                bord: s.bord,
-                aantal_spelers: s.aantal_spelers,
-                spelers: s.spelers.into_iter().map(|x| x.speler).collect(),
-                gestart: s.gestart,
-                aan_de_beurt: s.aan_de_beurt,
-                jouw_plek: plek + 1,
-                afgelopen: s.afgelopen,
-                winnaar: s.winnaar,
-                denktijd_s: s.denktijd_s,
-                laatste_activiteit,
-                snel: s.snel,
-            });
+            let potje_id = r.i64(0)?;
+            if lijst.last().is_none_or(|p| p.potje_id != potje_id) {
+                let snel = r.bool(3)?;
+                let aan_de_beurt = r.optie_u32(8)?.map(|plek| plek + 1);
+                let afgelopen = r.bool(9)?;
+                lijst.push(MijnPotje {
+                    potje_id,
+                    uitnodiging: if snel { String::new() } else { r.tekst(4)? },
+                    bord: r.tekst(5)?,
+                    aantal_spelers: r.u32(6)?,
+                    spelers: Vec::new(),
+                    gestart: aan_de_beurt.is_some() || afgelopen,
+                    aan_de_beurt,
+                    jouw_plek: r.u32(1)? + 1,
+                    afgelopen,
+                    winnaar: r.optie_u32(10)?.map(|plek| plek + 1),
+                    denktijd_s: r.optie_u32(7)?,
+                    laatste_activiteit: r.i64(2)?,
+                    snel,
+                });
+            }
+            let potje = lijst.last_mut().expect("net toegevoegd");
+            potje.spelers.push(potje_speler(&r, 11, potje.snel)?);
         }
-        lijst.sort_by(|a, b| b.laatste_activiteit.cmp(&a.laatste_activiteit).then(b.potje_id.cmp(&a.potje_id)));
         Ok(lijst)
     }
 
-    /// De Ranglijst: jij en de Spelers met wie je ooit een Potje deelde, met hun afgelopen online Potjes.
-    /// Hoogste Rating eerst, dan meest gewonnen, dan minst gespeeld, dan op Spelersnaam. Spelers zonder afgelopen Potje staan er niet op.
+    /// De Ranglijst: jij en de Spelers met wie je ooit een Potje deelde, met al hun afgelopen online Potjes.
     pub fn ranglijst(&self, speler_id: i64) -> Result<Vec<RanglijstRij>, Fout> {
-        let nu = self.klok.nu_ms();
-        let potjes = self.db.rijen(
-            "SELECT DISTINCT potje_id FROM potje_speler WHERE speler_id IN (
-                 SELECT b.speler_id FROM potje_speler a JOIN potje_speler b ON a.potje_id = b.potje_id
+        let mut lijst = self.db.rijen(
+            "SELECT s.id, s.spelersnaam, s.gespeeld, s.gewonnen, s.rating FROM speler s
+             WHERE s.verwijderd = 0 AND s.gespeeld > 0 AND s.id IN (
+                 SELECT b.speler_id FROM potje_speler a JOIN potje_speler b ON b.potje_id = a.potje_id
                  WHERE a.speler_id = ?1)",
             p![speler_id],
-        )?;
-        let mut telling: HashMap<i64, RanglijstRij> = HashMap::new();
-        for r in potjes {
-            let s = stand_van(&self.db, r.i64(0)?, nu)?;
-            if !s.afgelopen {
-                continue;
-            }
-            for x in &s.spelers {
-                let rij = telling.entry(x.speler.speler_id).or_insert_with(|| RanglijstRij {
-                    speler_id: x.speler.speler_id,
-                    spelersnaam: x.speler.spelersnaam.clone(),
-                    gespeeld: 0,
-                    gewonnen: 0,
-                    rating: 0,
-                });
-                rij.gespeeld += 1;
-                if s.winnaar == Some(x.speler.plek) {
-                    rij.gewonnen += 1;
-                }
-            }
-        }
-        // Alleen Spelers van wie jij een Potje deelde (of jezelf) horen op jouw Ranglijst.
-        let zichtbaar = self
-            .db
-            .rijen(
-                "SELECT DISTINCT b.speler_id, s.rating FROM potje_speler a JOIN potje_speler b ON a.potje_id = b.potje_id
-                 JOIN speler s ON s.id = b.speler_id WHERE a.speler_id = ?1 AND s.verwijderd = 0",
-                p![speler_id],
-            )?
-            .iter()
-            .map(|r| Ok((r.i64(0)?, r.i64(1)?)))
-            .collect::<Result<HashMap<_, _>, Fout>>()?;
-        let mut lijst: Vec<RanglijstRij> = telling
-            .into_values()
-            .filter_map(|r| zichtbaar.get(&r.speler_id).map(|&rating| RanglijstRij { rating, ..r }))
-            .collect();
+        )?.iter().map(|r| Ok(RanglijstRij {
+            speler_id: r.i64(0)?, spelersnaam: r.tekst(1)?, gespeeld: r.u32(2)?, gewonnen: r.u32(3)?, rating: r.i64(4)?,
+        })).collect::<Result<Vec<_>, Fout>>()?;
         lijst.sort_by(|a, b| {
             b.rating.cmp(&a.rating).then(b.gewonnen.cmp(&a.gewonnen)).then(a.gespeeld.cmp(&b.gespeeld)).then_with(|| a.spelersnaam.to_lowercase().cmp(&b.spelersnaam.to_lowercase())).then(a.speler_id.cmp(&b.speler_id))
         });
         Ok(lijst)
     }
 
-    /// De eigen Statistieken van de Speler, uit de afgelopen online Potjes. Elk Potje wordt opnieuw afgespeeld.
+    /// De eigen Statistieken van de Speler, uit de afgelopen online Potjes.
     pub fn statistieken(&self, speler_id: i64) -> Result<Statistieken, Fout> {
         let db = &self.db;
-        let potjes = db.rijen(
-            "SELECT p.id FROM potje p JOIN potje_speler ps ON ps.potje_id = p.id
-             WHERE ps.speler_id = ?1 AND p.zoek_tot_ms IS NULL AND p.afgelopen = 1 ORDER BY p.id",
+        // Bij gelijke Records telt het oudste Potje. Lees de namen alleen voor de twee Records.
+        let cijfers = een(db.rij(
+            "WITH eigen AS (
+                 SELECT potje_id, eind_plek, gewonnen_ms, status, eigen_zetten, max_sprongen
+                 FROM potje_speler WHERE speler_id = ?1 AND eind_plek IS NOT NULL
+             )
+             SELECT COUNT(*), COUNT(gewonnen_ms), COALESCE(SUM(eind_plek), 0),
+                    (SELECT potje_id FROM eigen WHERE max_sprongen > 0 ORDER BY max_sprongen DESC, potje_id LIMIT 1),
+                    (SELECT potje_id FROM eigen WHERE gewonnen_ms IS NOT NULL AND status = 'klaar'
+                     ORDER BY eigen_zetten, potje_id LIMIT 1)
+             FROM eigen",
             p![speler_id],
-        )?;
-        let (mut gespeeld, mut gewonnen, mut plekken) = (0u32, 0u32, 0u32);
-        let mut langste: Option<StatistiekRecord> = None;
-        let mut snelste: Option<StatistiekRecord> = None;
-        for r in potjes {
-            let info = potje_info(db, r.i64(0)?)?;
-            let Some(mijn) = info.spelers.iter().find(|s| s.speler_id == speler_id) else { continue };
-            let mijn_plek = mijn.plek as usize - 1;
-            let tegenstanders: Vec<String> =
-                info.spelers.iter().filter(|s| s.speler_id != speler_id).map(|s| s.spelersnaam.clone()).collect();
-            let n = info.aantal_spelers as usize;
-            // Eerst afspelen: dat vult ook het aantal Sprongen van oude Zetten.
-            let game = speel_af(db, &info)?.game;
-            if !game.is_over() {
-                continue;
-            }
-            let eigen = een(db.rij(
-                "SELECT COUNT(*), COALESCE(MAX(sprongen), 0) FROM zet WHERE potje_id = ?1 AND speler_plek = ?2 AND soort = 'zet'",
-                p![info.potje_id, mijn_plek as i64],
-            )?)?;
-            let (eigen_zetten, potje_sprongen) = (eigen.u32(0)?, eigen.u32(1)?);
-            gespeeld += 1;
-            let ranking = game.ranking();
-            // Wie niet in de eindvolgorde staat (opgegeven) krijgt de laatste plek.
-            plekken += ranking.iter().position(|&x| x == mijn_plek).map_or(n, |i| i + 1) as u32;
-            if game.winner() == Some(mijn_plek) {
-                gewonnen += 1;
-                // Een overwinning telt alleen als de Speler zelf alle stenen in de doelpunt kreeg.
-                if game.player_state(mijn_plek) == Some(PlayerState::Finished) && snelste.as_ref().is_none_or(|s| eigen_zetten < s.waarde) {
-                    snelste = Some(StatistiekRecord { potje_id: info.potje_id, waarde: eigen_zetten, tegenstanders: tegenstanders.clone() });
+        )?)?;
+        let (gespeeld, gewonnen, plekken) = (cijfers.u32(0)?, cijfers.u32(1)?, cijfers.u32(2)?);
+        let (lang, snel) = (cijfers.optie_i64(3)?, cijfers.optie_i64(4)?);
+        let mut langste = None;
+        let mut snelste = None;
+        if lang.is_some() || snel.is_some() {
+            for r in db.rijen(
+                "SELECT ik.potje_id, ik.max_sprongen, ik.eigen_zetten, s.spelersnaam
+                 FROM potje_speler ik JOIN potje_speler ps ON ik.potje_id = ps.potje_id
+                 JOIN speler s ON s.id = ps.speler_id
+                 WHERE ik.speler_id = ?1 AND ps.speler_id <> ?1 AND ik.potje_id IN (?2, ?3) ORDER BY ps.plek",
+                p![speler_id, lang, snel],
+            )? {
+                let potje_id = r.i64(0)?;
+                for (id, record, waarde) in [(lang, &mut langste, r.u32(1)?), (snel, &mut snelste, r.u32(2)?)] {
+                    if id == Some(potje_id) {
+                        record.get_or_insert_with(|| StatistiekRecord { potje_id, waarde, tegenstanders: Vec::new() })
+                            .tegenstanders.push(r.tekst(3)?);
+                    }
                 }
-            }
-            if potje_sprongen > 0 && langste.as_ref().is_none_or(|l| potje_sprongen > l.waarde) {
-                langste = Some(StatistiekRecord { potje_id: info.potje_id, waarde: potje_sprongen, tegenstanders });
             }
         }
         // Alleen Snel potjes hebben een Ratingwijziging; de laatste 50, op het moment van de laatste Zet.
         let mut rating_verloop: Vec<i64> = db
             .rijen(
-                "SELECT w.na FROM rating_wijziging w WHERE w.speler_id = ?1
-                 ORDER BY COALESCE((SELECT MAX(z.tijd_ms) FROM zet z WHERE z.potje_id = w.potje_id), 0) DESC, w.potje_id DESC LIMIT ?2",
+                "SELECT w.na FROM rating_wijziging w JOIN potje p ON p.id = w.potje_id WHERE w.speler_id = ?1
+                 ORDER BY p.eind_ms DESC, w.potje_id DESC LIMIT ?2",
                 p![speler_id, STATISTIEKEN_RATING_PUNTEN as i64],
             )?
             .iter()
@@ -1229,88 +1215,10 @@ impl<D: Db> Opslag<D> {
         })
     }
 
-    /// De eigen Prestaties van de Speler, uit al zijn online Potjes (ook lopende voor de Sprongen). Altijd alle
-    /// tien, in de vaste volgorde van `PRESTATIES`. Elk Potje wordt opnieuw afgespeeld, zoals bij `statistieken`.
+    /// Altijd alle Prestaties in de vaste volgorde, ook de nog niet behaalde.
     pub fn prestaties(&self, speler_id: i64) -> Result<Vec<Prestatie>, Fout> {
-        let db = &self.db;
-        let potjes = db.rijen(
-            "SELECT p.id FROM potje p JOIN potje_speler ps ON ps.potje_id = p.id
-             WHERE ps.speler_id = ?1 AND p.zoek_tot_ms IS NULL ORDER BY p.id",
-            p![speler_id],
-        )?;
-        let mut behaald: std::collections::HashMap<&'static str, i64> = std::collections::HashMap::new();
-        let mut eerst = |id: &'static str, ms: i64| {
-            let e = behaald.entry(id).or_insert(ms);
-            *e = (*e).min(ms);
-        };
-        // (moment, potje) van elke gewonnen Potje, om de tiende, vijftigste en honderdste te vinden.
-        let mut winsten: Vec<(i64, i64)> = Vec::new();
-        // Per vriend het eerste moment dat een Potje met hem uit was (Potjes via een Uitnodiging, Uitdaging of de
-        // Vriendenlijst; geen Snel potje en geen Computerspeler).
-        let mut vrienden: std::collections::HashMap<i64, i64> = std::collections::HashMap::new();
-        for r in potjes {
-            let info = potje_info(db, r.i64(0)?)?;
-            let Some(mijn) = info.spelers.iter().find(|s| s.speler_id == speler_id) else { continue };
-            let mijn_plek = mijn.plek as usize - 1;
-            let n = info.aantal_spelers as usize;
-            // Eerst afspelen: dat vult ook het aantal Sprongen van oude Zetten.
-            let game = speel_af(db, &info)?.game;
-            let sprongen = een(db.rij(
-                "SELECT MIN(CASE WHEN sprongen >= 6 THEN COALESCE(tijd_ms, tijd * 1000) END),
-                        MIN(CASE WHEN sprongen >= 10 THEN COALESCE(tijd_ms, tijd * 1000) END)
-                 FROM zet WHERE potje_id = ?1 AND speler_plek = ?2 AND soort = 'zet'",
-                p![info.potje_id, mijn_plek as i64],
-            )?)?;
-            if let Some(ms) = sprongen.optie_i64(0)? {
-                eerst("jumps_6", ms);
-            }
-            if let Some(ms) = sprongen.optie_i64(1)? {
-                eerst("jumps_10", ms);
-            }
-            let laatste_ms = db
-                .rij("SELECT COALESCE(tijd_ms, tijd * 1000) FROM zet WHERE potje_id = ?1 ORDER BY nummer DESC LIMIT 1", p![info.potje_id])?
-                .map_or(Ok(0), |r| r.i64(0))?;
-            if game.is_over() && !info.snel {
-                for s in info.spelers.iter().filter(|s| s.speler_id != speler_id && s.computer.is_none()) {
-                    let e = vrienden.entry(s.speler_id).or_insert(laatste_ms);
-                    *e = (*e).min(laatste_ms);
-                }
-            }
-            if game.is_over() && game.winner() == Some(mijn_plek) {
-                winsten.push((laatste_ms, info.potje_id));
-                if info.bord == "vierkant" {
-                    eerst("square_win", laatste_ms);
-                }
-                if n == 6 {
-                    eerst("six_players_win", laatste_ms);
-                }
-            }
-        }
-        let mut vriendmomenten: Vec<i64> = vrienden.into_values().collect();
-        vriendmomenten.sort();
-        if let Some(&ms) = vriendmomenten.get(4) {
-            eerst("five_friends", ms);
-        }
-        // Reeks van zeven: zeven opeenvolgende dagen met een opgeloste Dagelijkse puzzel. Het moment is het midden van
-        // de dag van dag zeven (12:00 UTC), zodat elke tijdzone dezelfde datum laat zien.
-        let dagen = db.rijen("SELECT datum FROM puzzeldag WHERE speler_id = ?1 ORDER BY datum", p![speler_id])?;
-        let mut reeks = 0;
-        let mut vorige: Option<i64> = None;
-        for r in dagen {
-            let Some(dag) = datum_naar_dag(&r.tekst(0)?) else { continue };
-            reeks = if vorige == Some(dag - 1) { reeks + 1 } else { 1 };
-            vorige = Some(dag);
-            if reeks == 7 {
-                eerst("puzzle_streak_7", dag * 86_400_000 + 43_200_000);
-                break;
-            }
-        }
-        winsten.sort();
-        for (id, aantal) in [("first_win", 1), ("wins_10", 10), ("wins_50", 50), ("wins_100", 100)] {
-            if let Some(&(ms, _)) = winsten.get(aantal - 1) {
-                eerst(id, ms);
-            }
-        }
+        let behaald = self.db.rijen("SELECT prestatie_id, behaald_ms FROM speler_prestatie WHERE speler_id = ?1", p![speler_id])?
+            .iter().map(|r| Ok((r.tekst(0)?, r.i64(1)?))).collect::<Result<HashMap<_, _>, Fout>>()?;
         Ok(PRESTATIES.iter().map(|&id| Prestatie { id, behaald_ms: behaald.get(id).copied() }).collect())
     }
 
@@ -1323,7 +1231,10 @@ impl<D: Db> Opslag<D> {
         if dag < datum_naar_dag("2020-01-01").unwrap_or(0) || dag > vandaag + 1 {
             return Err(Fout::Ongeldig("That date is not valid"));
         }
-        self.db.voer_uit("INSERT OR IGNORE INTO puzzeldag (speler_id, datum) VALUES (?1, ?2)", p![speler_id, datum])
+        self.db.transactie(|| {
+            self.db.voer_uit("INSERT OR IGNORE INTO puzzeldag (speler_id, datum) VALUES (?1, ?2)", p![speler_id, datum])?;
+            werk_reeks_bij(&self.db, speler_id, Some(datum))
+        })
     }
 
     /// De Speler aan de beurt zet een steen van `van` naar `naar`. Halma-core beslist.
@@ -1437,7 +1348,7 @@ impl<D: Db> Opslag<D> {
             if let Some((potje_id, _, bezet)) = keuze {
                 db.voer_uit("INSERT INTO potje_speler (potje_id, plek, speler_id) VALUES (?1, ?2, ?3)", p![potje_id, bezet, speler_id])?;
                 if bezet + 1 >= aantal {
-                    db.voer_uit("UPDATE potje SET gestart_ms = ?2, zoek_tot_ms = NULL WHERE id = ?1", p![potje_id, nu])?;
+                    start_potje(db, potje_id, nu)?;
                 }
                 return stand_van(db, potje_id, nu);
             }
@@ -1502,10 +1413,12 @@ impl<D: Db> Opslag<D> {
                 }
             })?);
         }
-        for (potje_id, deadline) in self.deadlines()? {
-            if deadline > nu {
-                continue;
-            }
+        for rij in db.rijen(
+            "SELECT id FROM potje WHERE afgelopen = 0 AND deadline_ms <= ?1
+             UNION SELECT id FROM potje WHERE afgelopen = 0 AND computer_zet_ms <= ?1 ORDER BY id",
+            p![nu],
+        )? {
+            let potje_id = rij.i64(0)?;
             let stand = db.transactie(|| {
                 // Opnieuw lezen binnen de transactie: er kan net een Zet zijn gedaan.
                 if volgende_actie_ms(db, potje_id)?.is_none_or(|d| d > nu) {
@@ -1558,25 +1471,13 @@ impl<D: Db> Opslag<D> {
     /// Het eerstvolgende moment (milliseconden sinds 1970) waarop iets aan de beurt is:
     /// een Denktijd die afloopt of een Computerspeler die zijn Zet doet.
     pub fn volgende_deadline(&self) -> Result<Option<i64>, Fout> {
-        let zoek = self.db.rij("SELECT MIN(zoek_tot_ms) FROM potje WHERE snel = 1", &[])?.map_or(Ok(None), |r| r.optie_i64(0))?;
-        Ok(self.deadlines()?.into_iter().map(|(_, d)| d).chain(zoek).min())
-    }
-
-    /// Per lopend Potje het eerstvolgende moment waarop iets moet gebeuren.
-    fn deadlines(&self) -> Result<Vec<(i64, i64)>, Fout> {
-        let ids = self.db.rijen(
-            "SELECT p.id FROM potje p WHERE p.afgelopen = 0
-             AND ((p.denktijd_s IS NOT NULL AND p.gestart_ms IS NOT NULL) OR p.computer_zet_ms IS NOT NULL)",
-            &[],
-        )?;
-        let mut lijst = Vec::new();
-        for r in ids {
-            let id = r.i64(0)?;
-            if let Some(d) = volgende_actie_ms(&self.db, id)? {
-                lijst.push((id, d));
-            }
-        }
-        Ok(lijst)
+        een(self.db.rij(
+            "SELECT MIN(ms) FROM (
+                SELECT MIN(deadline_ms) AS ms FROM potje WHERE afgelopen = 0 AND deadline_ms IS NOT NULL
+                UNION ALL SELECT MIN(computer_zet_ms) FROM potje WHERE afgelopen = 0 AND computer_zet_ms IS NOT NULL
+                UNION ALL SELECT MIN(zoek_tot_ms) FROM potje WHERE snel = 1 AND zoek_tot_ms IS NOT NULL
+             )", &[],
+        )?)?.optie_i64(0)
     }
 
     /// Bewaart het push-abonnement van een toestel. Een bekend endpoint wordt bijgewerkt en telt als nieuwste. Boven
@@ -2343,7 +2244,7 @@ fn computerspeler_in(db: &impl Db, potje_id: i64, nu: i64) -> Result<Stand, Fout
     } else {
         let naam = kies(&vrij);
         // Eén rij per naam, voor alle Potjes samen: de tabel groeit niet met elk Potje.
-        let bestaand = db.rij("SELECT id FROM speler WHERE computer = ?2 AND spelersnaam = ?1", p![naam, COMPUTER_NIVEAU])?;
+        let bestaand = db.rij("SELECT id FROM speler WHERE computer = ?2 AND spelersnaam = ?1 AND verwijderd = 0", p![naam, COMPUTER_NIVEAU])?;
         match bestaand {
             Some(r) => r.i64(0)?,
             None => nieuw_id(&db.rijen(
@@ -2356,7 +2257,7 @@ fn computerspeler_in(db: &impl Db, potje_id: i64, nu: i64) -> Result<Stand, Fout
     let bezet = info.spelers.len() as u32;
     db.voer_uit("INSERT INTO potje_speler (potje_id, plek, speler_id) VALUES (?1, ?2, ?3)", p![potje_id, bezet, speler_id])?;
     if bezet + 1 >= info.aantal_spelers {
-        db.voer_uit("UPDATE potje SET gestart_ms = ?2, zoek_tot_ms = NULL WHERE id = ?1", p![potje_id, nu])?;
+        start_potje(db, potje_id, nu)?;
         // De eerste beurt kan ook van een Computerspeler zijn.
         let info = potje_info(db, potje_id)?;
         let Afgespeeld { game, versie, .. } = speel_af(db, &info)?;
@@ -2491,10 +2392,10 @@ fn verwijder_wachtend_potje(db: &impl Db, potje_id: i64) -> Result<(), Fout> {
 /// De spelregels (en dus het geldige aantal) komen uit halma-core; de Denktijd is een van [`DENKTIJDEN`] of geen.
 fn controleer_potjekeuze(bord: &str, aantal: u32, denktijd_s: Option<i64>) -> Result<(), Fout> {
     match bord {
-        "ster" if halma_core::Game::new_star(aantal as usize).is_none() => {
+        "ster" if !matches!(aantal, 2 | 3 | 4 | 6) => {
             return Err(Fout::Ongeldig("A game on the star board has 2, 3, 4 or 6 players"));
         }
-        "vierkant" if halma_core::Game::new_square(aantal as usize).is_none() => {
+        "vierkant" if !matches!(aantal, 2 | 4) => {
             return Err(Fout::Ongeldig("A game on the square board has 2 or 4 players"));
         }
         "ster" | "vierkant" => {}
@@ -2625,9 +2526,12 @@ fn laat_niet_toegelaten_afvallen(db: &impl Db, groep: i64, spelers: &mut Vec<i64
 fn maak_uitdaging_potje(db: &impl Db, groep: i64, bord: &str, denktijd_s: Option<i64>, totaal: u32, spelers: &[i64], nu: i64) -> Result<i64, Fout> {
     let vol = spelers.len() as u32 >= totaal;
     let potje_id = nieuw_id(&db.rijen(
-        "INSERT INTO potje (uitnodiging, bord, aantal_spelers, denktijd_s, gestart_ms) VALUES (?1, ?2, ?3, ?4, ?5) RETURNING id",
-        p![codes::nieuwe_uitnodiging(), bord, totaal, denktijd_s, vol.then_some(nu)],
+        "INSERT INTO potje (uitnodiging, bord, aantal_spelers, denktijd_s) VALUES (?1, ?2, ?3, ?4) RETURNING id",
+        p![codes::nieuwe_uitnodiging(), bord, totaal, denktijd_s],
     )?)?;
+    if vol {
+        start_potje(db, potje_id, nu)?;
+    }
     for (plek, &speler) in spelers.iter().enumerate() {
         db.voer_uit("INSERT INTO potje_speler (potje_id, plek, speler_id) VALUES (?1, ?2, ?3)", p![potje_id, plek as i64, speler])?;
     }
@@ -2684,6 +2588,16 @@ fn een(rij: Option<Rij>) -> Result<Rij, Fout> {
     rij.ok_or_else(|| Fout::Intern("geen rij terug".into()))
 }
 
+fn potje_speler(r: &Rij, i: usize, snel: bool) -> Result<PotjeSpeler, Fout> {
+    Ok(PotjeSpeler {
+        plek: r.u32(i)? + 1,
+        speler_id: r.i64(i + 1)?,
+        spelersnaam: r.tekst(i + 2)?,
+        computer: r.optie_u32(i + 3)?,
+        rating: snel.then(|| r.i64(i + 4)).transpose()?,
+    })
+}
+
 fn potje_info(db: &impl Db, potje_id: i64) -> Result<PotjeInfo, Fout> {
     let r = db
         .rij(
@@ -2703,7 +2617,7 @@ fn potje_info(db: &impl Db, potje_id: i64) -> Result<PotjeInfo, Fout> {
             p![potje_id],
         )?
         .iter()
-        .map(|r| Ok(PotjeSpeler { plek: r.u32(0)? + 1, speler_id: r.i64(1)?, spelersnaam: r.tekst(2)?, computer: r.optie_u32(3)?, rating: snel.then(|| r.i64(4)).transpose()? }))
+        .map(|r| potje_speler(r, 0, snel))
         .collect::<Result<Vec<_>, Fout>>()?;
     let vol = spelers.len() as u32 >= aantal_spelers;
     Ok(PotjeInfo { potje_id, uitnodiging, bord, aantal_spelers, spelers, vol, denktijd_s, snel, gestart_ms, zoek_tot_ms })
@@ -2765,10 +2679,11 @@ fn speel_af(db: &impl Db, info: &PotjeInfo) -> Result<Afgespeeld, Fout> {
     let mut versie = vanaf as u32;
     for r in &rijen {
         let (nummer, plek, van, naar, soort) = (r.u32(0)?, r.u32(1)?, r.i64(2)?, r.i64(3)?, r.tekst(4)?);
-        if r.optie_i64(5)?.is_none() {
+        let sprongen = if let Some(n) = r.optie_u32(5)? { n } else {
             let sprongen = if soort == "zet" { sprongen_in(&game, van as usize, naar as usize) } else { 0 };
             db.voer_uit("UPDATE zet SET sprongen = ?3 WHERE potje_id = ?1 AND nummer = ?2", p![info.potje_id, nummer, sprongen])?;
-        }
+            sprongen
+        };
         let uitkomst = if soort == "opgeven" {
             game.resign(plek as usize)
         } else if soort == "overgeslagen" {
@@ -2778,13 +2693,13 @@ fn speel_af(db: &impl Db, info: &PotjeInfo) -> Result<Afgespeeld, Fout> {
         };
         uitkomst.map_err(|e| Fout::Intern(format!("bewaarde zet {nummer} klopt niet meer: {e}")))?;
         versie = nummer;
-        laatste = Some(laatste_zet(nummer, plek, van, naar, &soort));
+        laatste = Some(laatste_zet(nummer, plek, van, naar, &soort, sprongen));
     }
     if rijen.is_empty() {
         // Alles stond al in de bewaarde stand: alleen de laatste Zet zelf nog, voor de app.
-        if let Some(r) = db.rij("SELECT nummer, speler_plek, van, naar, soort FROM zet WHERE potje_id = ?1 ORDER BY nummer DESC LIMIT 1", p![info.potje_id])? {
+        if let Some(r) = db.rij("SELECT nummer, speler_plek, van, naar, soort, sprongen FROM zet WHERE potje_id = ?1 ORDER BY nummer DESC LIMIT 1", p![info.potje_id])? {
             versie = r.u32(0)?;
-            laatste = Some(laatste_zet(versie, r.u32(1)?, r.i64(2)?, r.i64(3)?, &r.tekst(4)?));
+            laatste = Some(laatste_zet(versie, r.u32(1)?, r.i64(2)?, r.i64(3)?, &r.tekst(4)?, r.u32(5)?));
         }
     } else {
         bewaar_stand(db, info.potje_id, &game, versie)?;
@@ -2799,8 +2714,9 @@ struct Afgespeeld {
     laatste: Option<LaatsteZet>,
 }
 
-fn laatste_zet(nummer: u32, plek: u32, van: i64, naar: i64, soort: &str) -> LaatsteZet {
+fn laatste_zet(nummer: u32, plek: u32, van: i64, naar: i64, soort: &str, sprongen: u32) -> LaatsteZet {
     LaatsteZet {
+        sprongen,
         nummer,
         plek: plek + 1,
         soort: match soort {
@@ -2839,11 +2755,7 @@ fn bouw_stand(db: &impl Db, info: PotjeInfo, game: &Game, versie: u32, laatste_z
         .iter()
         .map(|s| StandSpeler {
             rating_verandering: wijzigingen.get(&s.speler_id).copied(),
-            status: match game.player_state(s.plek as usize - 1) {
-                Some(PlayerState::Finished) => "klaar",
-                Some(PlayerState::Resigned) => "opgegeven",
-                _ => "speelt",
-            },
+            status: spelerstatus(game, s.plek - 1),
             speler: s.clone(),
         })
         .collect();
@@ -2853,6 +2765,7 @@ fn bouw_stand(db: &impl Db, info: PotjeInfo, game: &Game, versie: u32, laatste_z
         None
     };
     Stand {
+        prestatie_mogelijk: laatste_zet.as_ref().map(|z| afgelopen || z.sprongen >= 6),
         denktijd_s: info.denktijd_s,
         deadline_ms,
         server_tijd_ms: nu,
@@ -2899,26 +2812,32 @@ fn bewaar_zet(
     (van, naar, soort, sprongen): ZetRij,
     nu: i64,
 ) -> Result<Stand, Fout> {
-    db.voer_uit(
-        "INSERT INTO zet (potje_id, nummer, speler_plek, van, naar, soort, tijd, tijd_ms, sprongen) VALUES (?1, ?2, ?3, ?4, ?5, ?6, unixepoch(), ?7, ?8)",
+    let tijd = een(db.rij(
+        "INSERT INTO zet (potje_id, nummer, speler_plek, van, naar, soort, tijd, tijd_ms, sprongen)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, unixepoch(), ?7, ?8) RETURNING tijd",
         p![info.potje_id, nummer, plek, van, naar, soort, nu, sprongen],
-    )?;
-    bewaar_stand(db, info.potje_id, game, nummer)?;
-    if game.is_over() {
-        db.voer_uit("UPDATE potje SET afgelopen = 1 WHERE id = ?1", p![info.potje_id])?;
-        // Zelfde transactie als het einde van het Potje: de Rating verandert nooit zonder dat het Potje eindigt.
-        if info.snel {
-            werk_ratings_bij(db, &mut info, game)?;
+    )?)?.i64(0)?;
+    vat_potje_samen(db, &info, game, nummer, Some(nu), Some(tijd))?;
+    if soort == "zet" {
+        db.voer_uit(
+            "UPDATE potje_speler SET eigen_zetten = eigen_zetten + 1, max_sprongen = MAX(max_sprongen, ?3)
+             WHERE potje_id = ?1 AND plek = ?2",
+            p![info.potje_id, plek, sprongen],
+        )?;
+        if sprongen >= 6 {
+            sprongprestaties(db, info.spelers[plek as usize].speler_id, sprongen, nu)?;
         }
     }
+    if !game.is_over() && game.player_state(plek as usize) != Some(PlayerState::Playing) {
+        db.voer_uit("UPDATE potje_speler SET status = ?3 WHERE potje_id = ?1 AND plek = ?2",
+            p![info.potje_id, plek, spelerstatus(game, plek)])?;
+    }
+    // De Rating verandert in dezelfde transactie als de eindstand.
+    if game.is_over() && info.snel {
+        werk_ratings_bij(db, &mut info, game)?;
+    }
     plan_computer(db, &info, game, nummer, nu)?;
-    let laatste = LaatsteZet {
-        nummer,
-        plek: plek + 1,
-        soort,
-        van: (van >= 0).then_some(van as u32),
-        naar: (naar >= 0).then_some(naar as u32),
-    };
+    let laatste = laatste_zet(nummer, plek, van, naar, soort, sprongen);
     Ok(bouw_stand(db, info, game, nummer, Some(laatste), nu))
 }
 
@@ -2969,21 +2888,12 @@ fn volgende_actie_ms(db: &impl Db, potje_id: i64) -> Result<Option<i64>, Fout> {
 /// Het moment waarop de huidige beurt afloopt: het begin van de beurt plus de denktijd.
 /// Het begin is de laatste Zet (ook een opgave of overgeslagen beurt), of het moment dat het Potje vol werd.
 fn deadline_ms(db: &impl Db, potje_id: i64) -> Result<Option<i64>, Fout> {
-    let Some(r) = db.rij(
-        "SELECT p.denktijd_s, p.gestart_ms,
-                (SELECT z.tijd_ms FROM zet z WHERE z.potje_id = p.id ORDER BY z.nummer DESC LIMIT 1)
-         FROM potje p WHERE p.id = ?1",
-        p![potje_id],
-    )?
-    else {
-        return Ok(None);
-    };
-    let (denktijd, gestart, laatste) = (r.optie_i64(0)?, r.optie_i64(1)?, r.optie_i64(2)?);
-    Ok((|| Some(laatste.or(gestart)? + denktijd? * 1000))())
+    db.rij("SELECT deadline_ms FROM potje WHERE id = ?1", p![potje_id])?.map_or(Ok(None), |r| r.optie_i64(0))
 }
 
 #[cfg(all(test, feature = "rusqlite"))]
 mod tests {
+    mod schaal;
     use super::*;
 
     #[test]
@@ -3015,6 +2925,7 @@ mod tests {
         let standen = o.verwijder_speler(ann.speler_id).unwrap();
         assert!(standen.is_empty(), "een afgelopen Potje verandert niet");
         assert_eq!(o.speler_van_sleutel(&ann.sleutel).unwrap_err(), Fout::NietIngelogd);
+        assert!(o.prestaties(ann.speler_id).unwrap().iter().all(|p| p.behaald_ms.is_none()));
     }
 
     #[test]
@@ -3209,8 +3120,8 @@ mod tests {
     #[test]
     fn bestaande_spelers_krijgen_bij_het_openen_een_vriendcode() {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
-        // De versie vlak voor de Vriendenlijst-migratie: daarna volgen het Vriendverzoek (162), de Uitdaging (163) en de Uitdaging aan meer vrienden (164) de puzzeldagen (175), de vlag test (273) en de bewaarde stand (282).
-        let oud = MIGRATIES.len() - 7;
+        // De versie vlak voor de Vriendenlijst-migratie.
+        let oud = MIGRATIES.iter().position(|sql| sql.contains("CREATE TABLE vriend (")).unwrap();
         for sql in &MIGRATIES[..oud] {
             conn.execute_batch(sql).unwrap();
         }
@@ -5106,7 +5017,8 @@ mod tests {
             }
             assert_eq!(prestatie(&o, ids[wie], id), None, "{id} nog niet");
             zet_tijd(&klok, 1_700_200_000_000);
-            o.doe_zet(ids[wie], p, laatste.0, laatste.1).unwrap();
+            let stand = o.doe_zet(ids[wie], p, laatste.0, laatste.1).unwrap();
+            assert_eq!(stand.prestatie_mogelijk, Some(true));
             assert_eq!(prestatie(&o, ids[wie], id), Some(1_700_200_000_000), "{id} in een lopend Potje");
             // De tegenstander krijgt de Prestatie niet.
             assert_eq!(prestatie(&o, ids[1 - wie], id), None);

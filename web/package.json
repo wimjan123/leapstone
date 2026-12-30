@@ -13,7 +13,7 @@
   },
   "type": "module",
   "scripts": {
-    "wasm": "wasm-pack build ../crates/halma-core --target web --out-dir ../../web/src/wasm --out-name halma_core",
+    "wasm": "wasm-pack build ../crates/halma-core --target web --out-dir ../../web/src/wasm --out-name halma_core --profile wasm-release",
     "wasm3d": "wasm-pack build ../crates/halma-bord3d --target web --out-dir ../../web/src/wasm3d --out-name halma_bord3d --profile wasm-release -- --features app",
     "bak-bord3d": "node scripts/bak-bord3d/bak.mjs && node scripts/bak-bord3d/omgeving.mjs",
     "wasm3d:snel": "wasm-pack build ../crates/halma-bord3d --target web --out-dir ../../web/src/wasm3d --out-name halma_bord3d --profile wasm-snel --no-opt -- --features app",

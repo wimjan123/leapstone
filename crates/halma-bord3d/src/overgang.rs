@@ -331,6 +331,12 @@ pub fn zakt_weg(soort: Soort) -> bool {
     matches!(soort, Soort::Naamplaat | Soort::Kom | Soort::Zegel)
 }
 
+/// Alleen na het volledig wegzakken bij inzoomen mag ook de schaduw verdwijnen.
+/// Een voorwerp dat bij een schermwissel piepklein begint, blijft wel in de tekenlijst.
+pub fn verborgen(soort: Soort, weg: f32) -> bool {
+    weg == 1.0 && zakt_weg(soort)
+}
+
 /// Een beetje ruimte tussen het blad en de jade aanwijzer eronder (vakken).
 const JADE_LUCHT: f32 = 0.2;
 
@@ -578,6 +584,20 @@ mod tests {
         assert_eq!(weg, 0.0);
         // Een traag beeld slaat het doel niet over.
         assert_eq!(zak_stap(0.9, true, 1.0), 1.0);
+    }
+
+    #[test]
+    fn verborgen_vanaf_het_laatste_beeld_en_meteen_terug_bij_uitzoomen() {
+        let terug = zak_stap(1.0, false, 0.001);
+        for soort in [Soort::Naamplaat, Soort::Kom, Soort::Zegel] {
+            assert!(!verborgen(soort, 0.0));
+            assert!(!verborgen(soort, 0.999));
+            assert!(verborgen(soort, 1.0));
+            assert!(!verborgen(soort, terug));
+        }
+        for soort in [Soort::Blad, Soort::Jade, Soort::Rood] {
+            assert!(!verborgen(soort, 1.0));
+        }
     }
 
     #[test]

@@ -44,6 +44,33 @@ export function restSeconden(deadline: number, nu: number): number {
   return Math.max(0, Math.ceil((deadline - nu) / 1000));
 }
 
+/**
+ * De klok van een lopende Denktijd: roept `tik` nu aan en daarna precies als er weer een hele seconde minder over is
+ * (`restSeconden` verandert dan). Hij stopt op 0 en rust zolang de app niet in beeld is; terug in beeld tikt hij meteen.
+ * Geeft een functie om te stoppen.
+ */
+export function denktijdKlok(deadlineMs: number, tik: (nu: number) => void): () => void {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const loop = (nu: number) => {
+    tik(nu);
+    const rest = deadlineMs - nu;
+    if (rest <= 0 || document.visibilityState === "hidden") return;
+    const over = rest % 1000 || 1000;
+    // Een timer gaat soms een milliseconde te vroeg af: reken dan met de seconde waarop hij hoorde te gaan, anders tikt hij twee keer.
+    timer = setTimeout(() => loop(Math.max(Date.now(), nu + over)), over);
+  };
+  const opZicht = () => {
+    clearTimeout(timer);
+    if (document.visibilityState !== "hidden") loop(Date.now());
+  };
+  document.addEventListener("visibilitychange", opZicht);
+  loop(Date.now());
+  return () => {
+    clearTimeout(timer);
+    document.removeEventListener("visibilitychange", opZicht);
+  };
+}
+
 /** Vanaf hier telt de HUD af in cijfers: altijd, zolang er een Denktijd is (taak 235; was de laatste 10 s). */
 export const AFTEL_VANAF_S = Number.POSITIVE_INFINITY;
 /** Vanaf hier is de tijd bijna op. */

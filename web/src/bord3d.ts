@@ -14,7 +14,7 @@
  */
 import type { KnopSpec } from "./knopplaten/knoppen";
 import { drieFout } from "./drie.svelte";
-import { laadOmgeving } from "./omgevingGeperst";
+import { maakPlaatjesLader } from "./bordplaatjes";
 import { startWasm } from "./wasmGeperst";
 
 declare const __HALMA_APP__: boolean;
@@ -85,58 +85,6 @@ export interface Bord3d {
 }
 
 type Module = Bord3d & { default: (opties?: { module_or_path: Response | Promise<Response> }) => Promise<unknown> };
-
-/** De plaatjes van het lakbord (`web/scripts/bak-bord3d`), op naam: `ster_kleur`, `omgeving_glans` ... */
-const PLAATJES: Record<string, string> = Object.fromEntries(
-  Object.entries(import.meta.glob<string>("./bord3d/halma_bord3d-*.{avif,bin}", { query: "?url", import: "default", eager: true })).map(
-    ([pad, url]) => [pad.replace(/^.*halma_bord3d-/, "").replace(/\.\w+$/, ""), url],
-  ),
-);
-/** Zijde van een omgevingskaart (zie `omgeving.mjs`). */
-const OMGEVING_MAAT: Record<string, number> = { omgeving_glans: 128, omgeving_licht: 32 };
-
-/** Een gelezen plaatje: maat en beeldpunten (RGBA, of de inhoud van een `.bin`). Leeg (maat 0): lezen mislukt, het bord kiest een effen kleur. */
-type Plaatje = { breedte: number; hoogte: number; data: Uint8Array };
-
-/** Haal een plaatje op en pak het uit tot beeldpunten. Mislukt het, dan een leeg plaatje. */
-async function leesPlaatje(naam: string): Promise<Plaatje> {
-  const url = PLAATJES[naam];
-  try {
-    if (!url) throw new Error(`no image ${naam}`);
-    if (naam in OMGEVING_MAAT) {
-      const maat = OMGEVING_MAAT[naam];
-      const xz = import.meta.env.PROD && !__HALMA_APP__ ? `${url}.xz` : undefined;
-      return { breedte: maat, hoogte: maat, data: await laadOmgeving(url, xz) };
-    }
-    const antwoord = await fetch(url);
-    if (!antwoord.ok) throw new Error(`${antwoord.status}`);
-    // Zonder omrekenen van kleur: normaal- en glanskaarten zijn getallen, geen kleuren.
-    const beeld = await createImageBitmap(await antwoord.blob(), { colorSpaceConversion: "none", premultiplyAlpha: "none" });
-    const { width: b, height: h } = beeld;
-    const doek = typeof OffscreenCanvas === "undefined" ? Object.assign(document.createElement("canvas"), { width: b, height: h }) : new OffscreenCanvas(b, h);
-    const g = doek.getContext("2d", { willReadFrequently: true }) as CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D;
-    g.drawImage(beeld, 0, 0);
-    beeld.close();
-    const data = g.getImageData(0, 0, b, h).data;
-    return { breedte: b, hoogte: h, data: new Uint8Array(data.buffer, data.byteOffset, data.byteLength) };
-  } catch {
-    return { breedte: 0, hoogte: 0, data: new Uint8Array() };
-  }
-}
-
-/** Geef een plaatje aan het bord zodra het gelezen is. */
-async function stuurPlaatje(m: Bord3d, naam: string, plaatje: Promise<Plaatje> = leesPlaatje(naam)): Promise<void> {
-  const { breedte, hoogte, data } = await plaatje;
-  try {
-    m.zet_plaatje(naam, breedte, hoogte, data);
-  } catch {
-    // Het bord is al gestopt.
-  }
-}
-
-/** De plaatjes die elk bord nodig heeft, en die van één speelveld. */
-const ALGEMEEN = ["tafel_kleur", "tafel_normaal", "tafel_ruw", "rand_kleur", "rand_normaal", "beslag_kleur", "beslag_normaal", "omgeving_glans", "omgeving_licht"];
-const veld = (vorm: "ster" | "vierkant") => ["kleur", "normaal", "orm"].map((n) => `${vorm}_${n}`);
 
 // Leeg als de WebAssembly niet gebouwd is: dan blijft de gewone build snel en werkt hij zonder Bevy.
 const modules = import.meta.glob<Module>("./wasm3d/halma_bord3d.js");
@@ -238,33 +186,33 @@ export function laadBord3d(kleuren: readonly string[]): Promise<Bord3d> {
     const laad = modules["./wasm3d/halma_bord3d.js"];
     if (!laad) throw new Error("The 3D board is not built in this version.");
     const m = await laad();
-    // De plaatjes gaan van de lijn zodra de WebAssembly binnen is: de browser vertaalt die dan nog en Bevy start daarna, en in die tijd
-    // staat de lijn stil. Eerder halen kan niet: dan delen ze de lijn met de WebAssembly en is het bord later binnen.
+    // Op het web krijgt de WebAssembly voorrang op de lijn. In de app staan de bestanden
+    // al op de telefoon en kan de browser ze uitpakken terwijl hij de WebAssembly vertaalt.
     let lijnVrij = () => {};
     const vrij = new Promise<void>((r) => (lijnVrij = r));
-    const eerste = [...ALGEMEEN, ...veld("ster")].map((naam) => ({ naam, plaatje: vrij.then(() => leesPlaatje(naam)) }));
-    // Zonder adres (een test, een build zonder WebAssembly-bestand): wasm-bindgen kiest zelf.
-    if (wasmAdres) await startWasm((module_or_path) => m.default({ module_or_path }), wasmXz, wasmAdres, undefined, undefined, lijnVrij);
-    else await m.default();
-    lijnVrij();
-    laag();
-    const eenvoudig = new URLSearchParams(location.search).get("kwaliteit") === "laag";
-    m.start("#bord3d", eenvoudig);
-    const minder = typeof matchMedia === "function" ? matchMedia("(prefers-reduced-motion: reduce)") : null;
-    m.zet_minder(!!minder?.matches);
-    minder?.addEventListener?.("change", (e) => m.zet_minder(e.matches));
-    m.zet_kleuren(Uint32Array.from(kleuren, (k) => parseInt(k.slice(1), 16)));
-    // De plaatjes: de algemene en die van het Sterbord meteen, die van het Vierkant bord bij het eerste Vierkant bord.
-    for (const { naam, plaatje } of eerste) void stuurPlaatje(m, naam, plaatje);
-    let vierkantGeladen = false;
+    const gestart = (async () => {
+      // Zonder adres (een test, een build zonder WebAssembly-bestand): wasm-bindgen kiest zelf.
+      if (wasmAdres) await startWasm((module_or_path) => m.default({ module_or_path }), wasmXz, wasmAdres, undefined, undefined, lijnVrij);
+      else await m.default();
+      lijnVrij();
+      laag();
+      const eenvoudig = new URLSearchParams(location.search).get("kwaliteit") === "laag";
+      m.start("#bord3d", eenvoudig);
+      const minder = typeof matchMedia === "function" ? matchMedia("(prefers-reduced-motion: reduce)") : null;
+      m.zet_minder(!!minder?.matches);
+      minder?.addEventListener?.("change", (e) => m.zet_minder(e.matches));
+      m.zet_kleuren(Uint32Array.from(kleuren, (k) => parseInt(k.slice(1), 16)));
+      return m;
+    })();
+    const wissel = maakPlaatjesLader(gestart);
+    if (__HALMA_APP__) lijnVrij();
+    void vrij.then(() => wissel(false));
+    await gestart;
     const bord: Bord3d = {
       ...m,
       zet_bord(vierkant, kijkX, kijkY, intro) {
-        if (vierkant && !vierkantGeladen) {
-          vierkantGeladen = true;
-          for (const naam of veld("vierkant")) void stuurPlaatje(m, naam);
-        }
         m.zet_bord(vierkant, kijkX, kijkY, intro);
+        void wissel(vierkant);
         gebouwd = vierkant;
       },
       stuurPlaten: (taal, platen, nummers, voor) => stuurPlaten(m, taal, platen, nummers, voor),

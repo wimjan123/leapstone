@@ -18,7 +18,9 @@
 
 use crate::board::Board;
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::hash::{BuildHasherDefault, Hasher};
+use std::sync::OnceLock;
 
 /// Geen buur in deze richting.
 const GEEN: u8 = u8::MAX;
@@ -67,57 +69,133 @@ impl std::error::Error for PuzzelFout {}
 // ---------------------------------------------------------------------------------------------
 
 /// De buren van het Sterbord als getallen, voor snelle Zetten op bitsets.
-/// Ook gebruikt door `cijfers` voor de kortste oversteek.
+/// Eenmalig opgebouwd via [`Raster::gedeeld`]. Ook gebruikt door `cijfers` voor de kortste oversteek.
 pub(crate) struct Raster {
     buur: [[u8; RICHTINGEN]; VAKKEN],
-    board: Board,
+    buur_masker: [u128; VAKKEN],
+    /// Geldige sprongparen `(over, land)` per vak, zonder `GEEN`.
+    sprong: [[(u8, u8); RICHTINGEN]; VAKKEN],
+    sprong_len: [u8; VAKKEN],
+    /// Bitmasker van alle `over`-vakken vanaf dit vak: als geen enkele bezet is, kan geen Sprong.
+    sprong_over_masker: [u128; VAKKEN],
+    doel: u128,
+    doel_vakken: [u8; 10],
+    doel_afstand: [i32; VAKKEN],
+    midden: Vec<u8>,
+    afstand_tot_doel_vak: [[u8; 10]; VAKKEN],
 }
 
 impl Raster {
-    pub(crate) fn nieuw() -> Raster {
+    /// Het eenmalig opgebouwde Sterbord-raster.
+    #[inline]
+    pub(crate) fn gedeeld() -> &'static Raster {
+        static RASTER: OnceLock<Raster> = OnceLock::new();
+        RASTER.get_or_init(Raster::nieuw)
+    }
+
+    fn nieuw() -> Raster {
         let board = Board::star();
         let mut buur = [[GEEN; RICHTINGEN]; VAKKEN];
-        for (v, rij) in buur.iter_mut().enumerate() {
-            for (d, plek) in rij.iter_mut().enumerate() {
+        let mut buur_masker = [0u128; VAKKEN];
+        for v in 0..VAKKEN {
+            for d in 0..RICHTINGEN {
                 if let Some(n) = board.neighbor(v, d) {
-                    *plek = n as u8;
+                    buur[v][d] = n as u8;
+                    buur_masker[v] |= 1u128 << n;
                 }
             }
         }
-        Raster { buur, board }
+        let mut sprong = [[(GEEN, GEEN); RICHTINGEN]; VAKKEN];
+        let mut sprong_len = [0u8; VAKKEN];
+        let mut sprong_over_masker = [0u128; VAKKEN];
+        for v in 0..VAKKEN {
+            let mut len = 0usize;
+            for d in 0..RICHTINGEN {
+                let over = buur[v][d];
+                if over == GEEN {
+                    continue;
+                }
+                let land = buur[over as usize][d];
+                if land == GEEN {
+                    continue;
+                }
+                sprong[v][len] = (over, land);
+                len += 1;
+                sprong_over_masker[v] |= 1u128 << over;
+            }
+            sprong_len[v] = len as u8;
+        }
+        let doel = board
+            .point(board.opposite_point(START_PUNT))
+            .iter()
+            .fold(0u128, |m, &v| m | 1u128 << v);
+        let mut doel_vakken = [0u8; 10];
+        let doel_aantal = bits_in(doel, &mut doel_vakken);
+        debug_assert_eq!(doel_aantal, 10);
+        let doel_hoek = doel_vakken
+            .iter()
+            .copied()
+            .max_by_key(|&v| hex_afstand(board.coords(v as usize), (0, 0)))
+            .expect("het doel heeft vakken") as usize;
+        let hoek = board.coords(doel_hoek);
+        let mut doel_afstand = [0i32; VAKKEN];
+        let mut afstand_tot_doel_vak = [[0u8; 10]; VAKKEN];
+        let mut midden = Vec::with_capacity(61);
+        for v in 0..VAKKEN {
+            let c = board.coords(v);
+            doel_afstand[v] = hex_afstand(c, hoek);
+            if hex_afstand(c, (0, 0)) <= 4 {
+                midden.push(v as u8);
+            }
+            for (i, &dv) in doel_vakken.iter().enumerate() {
+                afstand_tot_doel_vak[v][i] = hex_afstand(c, board.coords(dv as usize)) as u8;
+            }
+        }
+        Raster {
+            buur,
+            buur_masker,
+            sprong,
+            sprong_len,
+            sprong_over_masker,
+            doel,
+            doel_vakken,
+            doel_afstand,
+            midden,
+            afstand_tot_doel_vak,
+        }
     }
 
     /// De vakken waar de Steen op `van` heen kan: een stap of een Sprongketen.
     /// `bezet` zijn alle Stenen op het bord, ook de Steen op `van` zelf.
+    #[inline]
     pub(crate) fn bestemmingen(&self, bezet: u128, van: usize) -> u128 {
         // De Steen die zet is weg van zijn vak: hij springt niet over zichzelf.
         let bezet = bezet & !(1u128 << van);
-        let mut resultaat = 0u128;
-        for &n in &self.buur[van] {
-            if n != GEEN && bezet >> n & 1 == 0 {
-                resultaat |= 1u128 << n;
-            }
+        let mut resultaat = self.buur_masker[van] & !bezet;
+        if bezet & self.sprong_over_masker[van] == 0 {
+            return resultaat;
         }
         let mut bezocht = 1u128 << van;
         let mut stapel = [0u8; VAKKEN];
-        let mut hoogte = 1;
+        let mut hoogte = 1usize;
         stapel[0] = van as u8;
         while hoogte > 0 {
             hoogte -= 1;
             let op = stapel[hoogte] as usize;
-            for d in 0..RICHTINGEN {
-                let over = self.buur[op][d];
-                if over == GEEN || bezet >> over & 1 == 0 {
-                    continue;
+            if bezet & self.sprong_over_masker[op] == 0 {
+                continue;
+            }
+            let len = self.sprong_len[op] as usize;
+            for &(over, land) in &self.sprong[op][..len] {
+                if (bezet >> over) & 1 != 0 {
+                    let land_bit = 1u128 << land;
+                    if (bezet | bezocht) & land_bit == 0 {
+                        bezocht |= land_bit;
+                        resultaat |= land_bit;
+                        stapel[hoogte] = land;
+                        hoogte += 1;
+                    }
                 }
-                let land = self.buur[over as usize][d];
-                if land == GEEN || bezet >> land & 1 != 0 || bezocht >> land & 1 != 0 {
-                    continue;
-                }
-                bezocht |= 1u128 << land;
-                resultaat |= 1u128 << land;
-                stapel[hoogte] = land;
-                hoogte += 1;
             }
         }
         resultaat
@@ -128,13 +206,9 @@ impl Raster {
         let bezet = bezet & !(1u128 << van);
         let bezocht = bezocht | 1u128 << van;
         let mut resultaat = 0u128;
-        for d in 0..RICHTINGEN {
-            let over = self.buur[op][d];
-            if over == GEEN || bezet >> over & 1 == 0 {
-                continue;
-            }
-            let land = self.buur[over as usize][d];
-            if land != GEEN && bezet >> land & 1 == 0 && bezocht >> land & 1 == 0 {
+        let len = self.sprong_len[op] as usize;
+        for &(over, land) in &self.sprong[op][..len] {
+            if (bezet >> over) & 1 != 0 && ((bezet | bezocht) >> land) & 1 == 0 {
                 resultaat |= 1u128 << land;
             }
         }
@@ -142,8 +216,9 @@ impl Raster {
     }
 
     /// De vakken van een punt als bitset.
+    #[cfg(test)]
     fn punt(&self, punt: usize) -> u128 {
-        self.board
+        Board::star()
             .point(punt)
             .iter()
             .fold(0u128, |m, &v| m | 1u128 << v)
@@ -154,11 +229,12 @@ impl Raster {
 // De oplosser: breedte-eerst van twee kanten
 // ---------------------------------------------------------------------------------------------
 
-/// Een snelle vaste hash voor stand-sleutels. Geen toeval: dezelfde invoer geeft overal
-/// hetzelfde gedrag, en het is veel sneller dan de standaard hash voor `u128`.
+/// Een snelle vaste hash voor stand-sleutels (`u128`, gebruikt door `cijfers`).
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
 pub(crate) struct StandHash(u64);
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Hasher for StandHash {
     fn finish(&self) -> u64 {
         let h = self.0;
@@ -175,58 +251,154 @@ impl Hasher for StandHash {
     }
 }
 
-type Kaart = HashMap<u128, (u128, u8), BuildHasherDefault<StandHash>>;
+/// Snelle vaste hash voor ingepakte 3-stenen-standen (`u32`, 21 bits).
+#[derive(Default)]
+struct StandHash32(u64);
 
-/// Alle manieren om `n` Stenen op de vakken van `doel` te zetten, als bitsets.
-fn doelstanden(doel: u128, n: u32) -> Vec<u128> {
-    let vakken: Vec<u32> = (0..VAKKEN as u32).filter(|&v| doel >> v & 1 == 1).collect();
-    let mut uit = Vec::new();
-    fn kies(vakken: &[u32], van: usize, nog: u32, nu: u128, uit: &mut Vec<u128>) {
-        if nog == 0 {
-            uit.push(nu);
-            return;
-        }
-        for i in van..vakken.len() {
-            if vakken.len() - i < nog as usize {
-                break;
-            }
-            kies(vakken, i + 1, nog - 1, nu | 1u128 << vakken[i], uit);
+impl Hasher for StandHash32 {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0.rotate_left(5) ^ b as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
         }
     }
-    kies(&vakken, 0, n, 0, &mut uit);
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        let h = (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        self.0 = h ^ (h >> 29);
+    }
+}
+
+/// Masker voor de 21-bits ingepakte 3-stenen-stand in `Kaart`-waarden (`vorige | (diepte << 21)`).
+const STAND_MASKER: u32 = (1 << 21) - 1;
+
+/// Kaart van ingepakte stand -> `vorige_stand | (diepte << 21)`: 8 bytes per item in plaats van 48.
+type Kaart = HashMap<u32, u32, BuildHasherDefault<StandHash32>>;
+
+/// Pakt drie vaknummers (0..121) gesorteerd in 21 bits (`a < b < c`).
+#[inline]
+fn pak3(mut a: u8, mut b: u8, mut c: u8) -> u32 {
+    if a > b {
+        std::mem::swap(&mut a, &mut b);
+    }
+    if b > c {
+        std::mem::swap(&mut b, &mut c);
+    }
+    if a > b {
+        std::mem::swap(&mut a, &mut b);
+    }
+    (a as u32) | ((b as u32) << 7) | ((c as u32) << 14)
+}
+
+/// Pakt een 3-stenen-bitset (`u128`) in 21 bits.
+#[inline]
+fn pak3_u128(mut m: u128) -> u32 {
+    let a = m.trailing_zeros();
+    m &= m - 1;
+    let b = m.trailing_zeros();
+    m &= m - 1;
+    let c = m.trailing_zeros();
+    a | (b << 7) | (c << 14)
+}
+
+/// Pakt een 21-bits 3-stenen-stand weer uit naar een `u128`-bitset.
+#[inline]
+fn ontpak3(k: u32) -> u128 {
+    (1u128 << (k & 127)) | (1u128 << ((k >> 7) & 127)) | (1u128 << ((k >> 14) & 127))
+}
+
+/// Alle manieren om 3 Stenen op de 10 vakken van `doel_vakken` te zetten, als ingepakte `u32`.
+fn doelstanden3(doel_vakken: &[u8; 10]) -> Vec<u32> {
+    let mut uit = Vec::with_capacity(120);
+    for i in 0..10 {
+        for j in (i + 1)..10 {
+            for k in (j + 1)..10 {
+                uit.push(
+                    (doel_vakken[i] as u32)
+                        | ((doel_vakken[j] as u32) << 7)
+                        | ((doel_vakken[k] as u32) << 14),
+                );
+            }
+        }
+    }
     uit
 }
 
-/// Breidt een laag uit met alle Zetten van alle Stenen. Geeft de nieuwe laag en, als een
-/// stand ook in `andere` staat, de kortste totale lengte met die stand.
+/// Maximale kaartcapaciteit die tussen pogingen wordt hergebruikt; grotere uitschieters
+/// worden losgelaten zodat kleine volgende pogingen in de cache blijven.
+const MAX_HERGEBRUIK_CAP: usize = 4096;
+
+/// Herbruikbaar werkgeheugen voor [`los_op_met`], zodat pogingen in [`maak_telt`]
+/// geen nieuwe kaarten en lagen hoeven aan te maken.
+struct OplosBuffer {
+    heen: Kaart,
+    terug: Kaart,
+    laag_heen: Vec<u32>,
+    laag_terug: Vec<u32>,
+    nieuw: Vec<u32>,
+}
+
+impl OplosBuffer {
+    fn nieuw() -> OplosBuffer {
+        OplosBuffer {
+            heen: Kaart::with_capacity_and_hasher(512, BuildHasherDefault::default()),
+            terug: Kaart::with_capacity_and_hasher(512, BuildHasherDefault::default()),
+            laag_heen: Vec::with_capacity(256),
+            laag_terug: Vec::with_capacity(256),
+            nieuw: Vec::with_capacity(256),
+        }
+    }
+
+    #[inline]
+    fn wis_kaart(k: &mut Kaart) {
+        if k.capacity() > MAX_HERGEBRUIK_CAP {
+            *k = Kaart::with_capacity_and_hasher(512, BuildHasherDefault::default());
+        } else {
+            k.clear();
+        }
+    }
+}
+
+/// Breidt een laag uit met alle Zetten van alle Stenen. Schrijft de nieuwe laag in `nieuw`
+/// en geeft, als een stand ook in `andere` staat, de kortste totale lengte met die stand.
 fn breid_uit(
     raster: &Raster,
     grijs: u128,
-    laag: &[u128],
+    laag: &[u32],
     diepte: u8,
     deze: &mut Kaart,
     andere: &Kaart,
-) -> (Vec<u128>, Option<(u32, u128)>) {
-    let mut nieuw = Vec::new();
-    let mut raak: Option<(u32, u128)> = None;
+    nieuw: &mut Vec<u32>,
+) -> Option<(u32, u32)> {
+    nieuw.clear();
+    let mut raak: Option<(u32, u32)> = None;
+    let nieuwe_diepte_bits = ((diepte + 1) as u32) << 21;
     for &stand in laag {
-        let bezet = stand | grijs;
-        let mut stenen = stand;
-        while stenen != 0 {
-            let van = stenen.trailing_zeros() as usize;
-            stenen &= stenen - 1;
-            let mut naar = raster.bestemmingen(bezet, van);
+        let a = (stand & 127) as u8;
+        let b = ((stand >> 7) & 127) as u8;
+        let c = ((stand >> 14) & 127) as u8;
+        let bezet = (1u128 << a) | (1u128 << b) | (1u128 << c) | grijs;
+        let waarde = stand | nieuwe_diepte_bits;
+        let paren = [(a, b, c), (b, a, c), (c, a, b)];
+        for (van, r1, r2) in paren {
+            let mut naar = raster.bestemmingen(bezet, van as usize);
             while naar != 0 {
-                let n = naar.trailing_zeros();
+                let n = naar.trailing_zeros() as u8;
                 naar &= naar - 1;
-                let volgende = stand ^ (1u128 << van) ^ (1u128 << n);
-                if deze.contains_key(&volgende) {
-                    continue;
+                let volgende = pak3(n, r1, r2);
+                match deze.entry(volgende) {
+                    Entry::Occupied(_) => continue,
+                    Entry::Vacant(plek) => {
+                        plek.insert(waarde);
+                    }
                 }
-                deze.insert(volgende, (stand, diepte + 1));
                 nieuw.push(volgende);
-                if let Some(&(_, d)) = andere.get(&volgende) {
-                    let totaal = diepte as u32 + 1 + d as u32;
+                if let Some(&andere_val) = andere.get(&volgende) {
+                    let d = andere_val >> 21;
+                    let totaal = diepte as u32 + 1 + d;
                     if raak.is_none_or(|(t, _)| totaal < t) {
                         raak = Some((totaal, volgende));
                     }
@@ -234,11 +406,75 @@ fn breid_uit(
             }
         }
     }
-    (nieuw, raak)
+    raak
+}
+
+/// De kortste oplossing van een stand met vooraf berekende `eind`-standen en herbruikbare buffers.
+fn los_op_met(
+    raster: &Raster,
+    start: u128,
+    grijs: u128,
+    eind: &[u32],
+    max_zetten: u32,
+    buf: &mut OplosBuffer,
+) -> Option<Vec<(u8, u8)>> {
+    let start_k = pak3_u128(start);
+    OplosBuffer::wis_kaart(&mut buf.heen);
+    OplosBuffer::wis_kaart(&mut buf.terug);
+    buf.laag_heen.clear();
+    buf.laag_terug.clear();
+    buf.heen.insert(start_k, start_k);
+    for &e in eind {
+        buf.terug.insert(e, e);
+    }
+    if buf.terug.contains_key(&start_k) {
+        return Some(Vec::new());
+    }
+    buf.laag_heen.push(start_k);
+    buf.laag_terug.extend_from_slice(eind);
+    let (mut d_heen, mut d_terug) = (0u32, 0u32);
+    while d_heen + d_terug < max_zetten {
+        let heen_uitbreiden = buf.laag_heen.len() <= buf.laag_terug.len();
+        let raak = if heen_uitbreiden {
+            let raak = breid_uit(
+                raster,
+                grijs,
+                &buf.laag_heen,
+                d_heen as u8,
+                &mut buf.heen,
+                &buf.terug,
+                &mut buf.nieuw,
+            );
+            std::mem::swap(&mut buf.laag_heen, &mut buf.nieuw);
+            d_heen += 1;
+            raak
+        } else {
+            let raak = breid_uit(
+                raster,
+                grijs,
+                &buf.laag_terug,
+                d_terug as u8,
+                &mut buf.terug,
+                &buf.heen,
+                &mut buf.nieuw,
+            );
+            std::mem::swap(&mut buf.laag_terug, &mut buf.nieuw);
+            d_terug += 1;
+            raak
+        };
+        if let Some((_, midden)) = raak {
+            return Some(pad(start_k, midden, &buf.heen, &buf.terug));
+        }
+        if buf.laag_heen.is_empty() || buf.laag_terug.is_empty() {
+            return None;
+        }
+    }
+    None
 }
 
 /// De kortste oplossing van een stand, als die in hooguit `max_zetten` Zetten kan.
 /// Elke Zet is `(van, naar)`. Een stand die al klaar is, geeft een lege lijst.
+#[cfg(test)]
 fn los_op(
     raster: &Raster,
     start: u128,
@@ -246,67 +482,38 @@ fn los_op(
     doel: u128,
     max_zetten: u32,
 ) -> Option<Vec<(u8, u8)>> {
+    debug_assert_eq!(doel, raster.doel);
     let n = start.count_ones();
     if start & doel != start && n > doel.count_ones() {
         return None;
     }
-    let eind = doelstanden(doel, n);
-    let mut heen: Kaart = Kaart::default();
-    let mut terug: Kaart = Kaart::default();
-    heen.insert(start, (start, 0));
-    for &e in &eind {
-        terug.insert(e, (e, 0));
-    }
-    if terug.contains_key(&start) {
-        return Some(Vec::new());
-    }
-    let mut laag_heen = vec![start];
-    let mut laag_terug = eind;
-    let (mut d_heen, mut d_terug) = (0u32, 0u32);
-    while d_heen + d_terug < max_zetten {
-        let heen_uitbreiden = laag_heen.len() <= laag_terug.len();
-        let raak = if heen_uitbreiden {
-            let (nieuw, raak) =
-                breid_uit(raster, grijs, &laag_heen, d_heen as u8, &mut heen, &terug);
-            laag_heen = nieuw;
-            d_heen += 1;
-            raak
-        } else {
-            let (nieuw, raak) =
-                breid_uit(raster, grijs, &laag_terug, d_terug as u8, &mut terug, &heen);
-            laag_terug = nieuw;
-            d_terug += 1;
-            raak
-        };
-        if let Some((_, midden)) = raak {
-            return Some(pad(start, midden, &heen, &terug));
-        }
-        if laag_heen.is_empty() || laag_terug.is_empty() {
-            return None;
-        }
-    }
-    None
+    debug_assert_eq!(n, 3);
+    let eind = doelstanden3(&raster.doel_vakken);
+    let mut buf = OplosBuffer::nieuw();
+    los_op_met(raster, start, grijs, &eind, max_zetten, &mut buf)
 }
 
 /// Bouwt de Zetten van `start` via `midden` naar een opgeloste stand.
-fn pad(start: u128, midden: u128, heen: &Kaart, terug: &Kaart) -> Vec<(u8, u8)> {
+fn pad(start: u32, midden: u32, heen: &Kaart, terug: &Kaart) -> Vec<(u8, u8)> {
     let mut standen = vec![midden];
     let mut nu = midden;
     while nu != start {
-        nu = heen[&nu].0;
+        nu = heen[&nu] & STAND_MASKER;
         standen.push(nu);
     }
     standen.reverse();
     nu = midden;
-    while terug[&nu].1 > 0 {
-        nu = terug[&nu].0;
+    while (terug[&nu] >> 21) > 0 {
+        nu = terug[&nu] & STAND_MASKER;
         standen.push(nu);
     }
     standen
         .windows(2)
         .map(|w| {
-            let weg = w[0] & !w[1];
-            let aan = w[1] & !w[0];
+            let a = ontpak3(w[0]);
+            let b = ontpak3(w[1]);
+            let weg = a & !b;
+            let aan = b & !a;
             (weg.trailing_zeros() as u8, aan.trailing_zeros() as u8)
         })
         .collect()
@@ -494,7 +701,7 @@ impl Puzzel {
         if van >= VAKKEN || self.speler >> van & 1 == 0 {
             return Vec::new();
         }
-        let raster = Raster::nieuw();
+        let raster = Raster::gedeeld();
         bits(raster.bestemmingen(self.speler | self.grijs, van))
     }
 
@@ -503,14 +710,9 @@ impl Puzzel {
         if van >= VAKKEN || self.speler >> van & 1 == 0 {
             return Vec::new();
         }
-        let raster = Raster::nieuw();
+        let raster = Raster::gedeeld();
         let bezet = self.speler | self.grijs;
-        bits(
-            raster.buur[van]
-                .iter()
-                .filter(|&&n| n != GEEN && bezet >> n & 1 == 0)
-                .fold(0u128, |m, &n| m | 1u128 << n),
-        )
+        bits(raster.buur_masker[van] & !bezet)
     }
 
     /// Sprong voor Sprong, zoals `Game::next_jumps`: de vakken waar de Steen die deze Zet op
@@ -519,7 +721,7 @@ impl Puzzel {
         if van >= VAKKEN || huidige >= VAKKEN || self.speler >> van & 1 == 0 {
             return Vec::new();
         }
-        let raster = Raster::nieuw();
+        let raster = Raster::gedeeld();
         let bezocht = bezocht
             .iter()
             .filter(|&&v| v < VAKKEN)
@@ -538,7 +740,7 @@ impl Puzzel {
         if self.speler >> van & 1 == 0 {
             return Err(PuzzelFout::GeenEigenSteen);
         }
-        let raster = Raster::nieuw();
+        let raster = Raster::gedeeld();
         if raster.bestemmingen(self.speler | self.grijs, van) >> naar & 1 == 0 {
             return Err(PuzzelFout::OngeldigeBestemming);
         }
@@ -550,12 +752,24 @@ impl Puzzel {
 
 /// De nummers van de gezette bits, van laag naar hoog.
 fn bits(mut m: u128) -> Vec<usize> {
-    let mut uit = Vec::new();
+    let mut uit = Vec::with_capacity(m.count_ones() as usize);
     while m != 0 {
         uit.push(m.trailing_zeros() as usize);
         m &= m - 1;
     }
     uit
+}
+
+/// Schrijft de nummers van de gezette bits, van laag naar hoog, in een vaste stapelrij.
+#[inline]
+fn bits_in<const N: usize>(mut m: u128, uit: &mut [u8; N]) -> usize {
+    let mut len = 0;
+    while m != 0 {
+        uit[len] = m.trailing_zeros() as u8;
+        len += 1;
+        m &= m - 1;
+    }
+    len
 }
 
 /// Maakt de puzzel van een dagnummer. Probeert opeenvolgende kandidaten uit één vaste reeks
@@ -574,22 +788,19 @@ fn maak_met(nummer: i64, moeilijkheid: Moeilijkheid, instelling: &Instelling) ->
 
 /// Maakt de puzzel en geeft ook het aantal kandidaten dat nodig was.
 fn maak_telt(nummer: i64, moeilijkheid: Moeilijkheid, instelling: &Instelling) -> (Puzzel, u32) {
-    let raster = Raster::nieuw();
-    let doel = raster.punt(raster.board.opposite_point(START_PUNT));
-    let doel_vakken = bits(doel);
-    // De top van het doel, voor de afstand: de punt van de ster.
-    let doel_hoek = *doel_vakken
-        .iter()
-        .max_by_key(|&&v| hex_afstand(raster.board.coords(v), (0, 0)))
-        .expect("het doel heeft vakken");
-    let hoek = raster.board.coords(doel_hoek);
-    // Grijze Stenen staan in het midden van het bord (de zeshoek tussen de punten).
-    let midden: Vec<usize> = (0..VAKKEN)
-        .filter(|&v| hex_afstand(raster.board.coords(v), (0, 0)) <= 4)
-        .collect();
+    let raster = Raster::gedeeld();
+    let doel = raster.doel;
+    let doel_vakken = &raster.doel_vakken;
+    let midden = &raster.midden;
+    debug_assert_eq!(instelling.stenen, 3);
+    let eind = doelstanden3(doel_vakken);
+    let mut buf = OplosBuffer::nieuw();
 
     let mut toeval =
         Toeval((nummer as u64).wrapping_mul(0xD1B5_4A32_D192_ED03) ^ 0x4C45_4150_5354_4F4E);
+    let mut speler_vakken = [0u8; 10];
+    let mut dichtbij = [0u8; 10];
+    let mut naar = [0u8; VAKKEN];
     for poging in 1u32.. {
         // Grijze Stenen.
         let mut grijs = 0u128;
@@ -605,26 +816,28 @@ fn maak_telt(nummer: i64, moeilijkheid: Moeilijkheid, instelling: &Instelling) -
         // dicht bij de top van het doel staat, komt eerst aan de beurt.
         let mut zetten_gedaan = 0;
         while zetten_gedaan < instelling.terugzetten {
-            let dichtbij = bits(speler)
-                .into_iter()
-                .filter(|&v| hex_afstand(raster.board.coords(v), hoek) < instelling.afstand)
-                .collect::<Vec<_>>();
-            let kandidaten = if dichtbij.is_empty() {
-                bits(speler)
+            let speler_len = bits_in(speler, &mut speler_vakken);
+            let mut dichtbij_len = 0;
+            for &v in &speler_vakken[..speler_len] {
+                if raster.doel_afstand[v as usize] < instelling.afstand {
+                    dichtbij[dichtbij_len] = v;
+                    dichtbij_len += 1;
+                }
+            }
+            let kandidaten = if dichtbij_len == 0 {
+                &speler_vakken[..speler_len]
             } else {
-                dichtbij
+                &dichtbij[..dichtbij_len]
             };
-            let van = kandidaten[toeval.onder(kandidaten.len())];
-            let naar = bits(raster.bestemmingen(speler | grijs, van));
-            if naar.is_empty() {
+            let van = kandidaten[toeval.onder(kandidaten.len())] as usize;
+            let naar_len = bits_in(raster.bestemmingen(speler | grijs, van), &mut naar);
+            if naar_len == 0 {
                 continue;
             }
-            let mut kies = naar[toeval.onder(naar.len())];
+            let mut kies = naar[toeval.onder(naar_len)] as usize;
             for _ in 1..instelling.keuzes {
-                let ander = naar[toeval.onder(naar.len())];
-                if hex_afstand(raster.board.coords(ander), hoek)
-                    > hex_afstand(raster.board.coords(kies), hoek)
-                {
+                let ander = naar[toeval.onder(naar_len)] as usize;
+                if raster.doel_afstand[ander] > raster.doel_afstand[kies] {
                     kies = ander;
                 }
             }
@@ -632,18 +845,30 @@ fn maak_telt(nummer: i64, moeilijkheid: Moeilijkheid, instelling: &Instelling) -
             zetten_gedaan += 1;
         }
         // Goedkope controles eerst, de zoeker als laatste.
-        let ver_genoeg = bits(speler)
-            .iter()
-            .all(|&v| hex_afstand(raster.board.coords(v), hoek) >= instelling.afstand);
-        if !ver_genoeg || speler & doel != 0 {
+        if speler & doel != 0 {
             continue;
         }
-        let stappen = naief(&raster, speler, doel);
+        let mut ver_genoeg = true;
+        let mut rest = speler;
+        while rest != 0 {
+            let v = rest.trailing_zeros() as usize;
+            rest &= rest - 1;
+            if raster.doel_afstand[v] < instelling.afstand {
+                ver_genoeg = false;
+                break;
+            }
+        }
+        if !ver_genoeg {
+            continue;
+        }
+        let stappen = naief(raster, speler, doel);
         if stappen < instelling.streef.0 + instelling.naief_extra {
             continue;
         }
         // Door het terugspelen bestaat er een oplossing van hooguit `terugzetten` Zetten.
-        let Some(oplossing) = los_op(&raster, speler, grijs, doel, instelling.terugzetten) else {
+        let Some(oplossing) =
+            los_op_met(raster, speler, grijs, &eind, instelling.terugzetten, &mut buf)
+        else {
             continue;
         };
         let streefgetal = oplossing.len() as u32;
@@ -652,7 +877,7 @@ fn maak_telt(nummer: i64, moeilijkheid: Moeilijkheid, instelling: &Instelling) -
         {
             continue;
         }
-        let a = analyseer(&raster, speler, grijs, &oplossing);
+        let a = analyseer(raster, speler, grijs, &oplossing);
         if !a.over_grijs || a.langste_keten < instelling.keten {
             continue;
         }
@@ -767,12 +992,12 @@ fn analyseer(raster: &Raster, start: u128, grijs: u128, oplossing: &[(u8, u8)]) 
 /// de kortste totale afstand als je de Stenen aan doelvakken koppelt. Grijze Stenen en andere
 /// Stenen in de weg maken het alleen langer.
 fn naief(raster: &Raster, speler: u128, doel: u128) -> u32 {
-    let stenen = bits(speler);
-    let vakken = bits(doel);
+    debug_assert_eq!(doel, raster.doel);
+    let mut stenen = [0u8; 10];
+    let len = bits_in(speler, &mut stenen);
     fn koppel(
-        raster: &Raster,
-        stenen: &[usize],
-        vakken: &[usize],
+        afstand: &[[u8; 10]; VAKKEN],
+        stenen: &[u8],
         gebruikt: u32,
         som: u32,
         beste: &mut u32,
@@ -781,18 +1006,19 @@ fn naief(raster: &Raster, speler: u128, doel: u128) -> u32 {
             *beste = (*beste).min(som);
             return;
         };
-        for (i, &vak) in vakken.iter().enumerate() {
+        let rij = &afstand[steen as usize];
+        for (i, &d) in rij.iter().enumerate() {
             if gebruikt >> i & 1 == 1 {
                 continue;
             }
-            let d = hex_afstand(raster.board.coords(steen), raster.board.coords(vak)) as u32;
-            if som + d < *beste {
-                koppel(raster, rest, vakken, gebruikt | 1 << i, som + d, beste);
+            let nieuw = som + d as u32;
+            if nieuw < *beste {
+                koppel(afstand, rest, gebruikt | 1 << i, nieuw, beste);
             }
         }
     }
     let mut beste = u32::MAX;
-    koppel(raster, &stenen, &vakken, 0, 0, &mut beste);
+    koppel(&raster.afstand_tot_doel_vak, &stenen[..len], 0, 0, &mut beste);
     beste
 }
 
@@ -902,15 +1128,15 @@ mod tests {
     fn het_streefgetal_is_het_kortste_aantal_zetten() {
         // Zoek op een andere manier (alleen vooruit, breedte-eerst) of er een kortere
         // oplossing is voor de makkelijke puzzels. Het Streefgetal is dan echt het minimum.
-        let raster = Raster::nieuw();
+        let raster = Raster::gedeeld();
         for (j, m, d) in datums(14) {
             let p = Puzzel::voor_datum(j, m, d).unwrap();
             if p.moeilijkheid() != Moeilijkheid::Makkelijk {
                 continue;
             }
-            let korter = los_op(&raster, p.start, p.grijs, p.doel, p.streefgetal() - 1);
+            let korter = los_op(raster, p.start, p.grijs, p.doel, p.streefgetal() - 1);
             assert!(korter.is_none(), "{j}-{m}-{d} heeft een kortere oplossing");
-            let precies = los_op(&raster, p.start, p.grijs, p.doel, p.streefgetal());
+            let precies = los_op(raster, p.start, p.grijs, p.doel, p.streefgetal());
             assert_eq!(precies.map(|o| o.len() as u32), Some(p.streefgetal()));
         }
     }
@@ -971,7 +1197,8 @@ mod tests {
     fn zetten_volgen_de_gewone_regels_van_een_potje() {
         // Op willekeurige standen geven de regels van de puzzel dezelfde bestemmingen als
         // `destinations_on` van een gewoon Potje.
-        let raster = Raster::nieuw();
+        let raster = Raster::gedeeld();
+        let board = Board::star();
         let mut toeval = Toeval(7);
         for _ in 0..300 {
             let mut bezet = 0u128;
@@ -985,7 +1212,7 @@ mod tests {
             for van in bits(bezet) {
                 assert_eq!(
                     bits(raster.bestemmingen(bezet, van)),
-                    destinations_on(&raster.board, &stenen, van),
+                    destinations_on(&board, &stenen, van),
                     "vak {van}"
                 );
             }
@@ -995,7 +1222,7 @@ mod tests {
         p.speler = 1u128 << 0;
         p.start = p.speler;
         p.grijs = 0;
-        let buren: Vec<usize> = (0..6).filter_map(|d| raster.board.neighbor(0, d)).collect();
+        let buren: Vec<usize> = (0..6).filter_map(|d| board.neighbor(0, d)).collect();
         assert_eq!(p.stappen(0), {
             let mut b = buren.clone();
             b.sort_unstable();
@@ -1004,9 +1231,9 @@ mod tests {
         // Een grijze Steen naast de Steen: springen kan, stappen naar dat vak niet.
         let over = buren[0];
         let dir = (0..6)
-            .find(|&d| raster.board.neighbor(0, d) == Some(over))
+            .find(|&d| board.neighbor(0, d) == Some(over))
             .unwrap();
-        let land = raster.board.neighbor(over, dir).unwrap();
+        let land = board.neighbor(over, dir).unwrap();
         p.grijs = 1u128 << over;
         assert!(!p.stappen(0).contains(&over));
         assert!(p.bestemmingen(0).contains(&land));
@@ -1119,9 +1346,9 @@ mod tests {
 
     #[test]
     fn de_kortste_oplossing_springt_ook_over_grijze_stenen() {
-        let raster = Raster::nieuw();
+        let raster = Raster::gedeeld();
         for &((j, m, d), ref p) in jaar() {
-            let a = analyseer(&raster, p.start, p.grijs, &p.oplossing);
+            let a = analyseer(raster, p.start, p.grijs, &p.oplossing);
             assert!(a.sprongzetten >= 1, "{j}-{m}-{d} heeft geen Sprong");
             assert!(
                 a.over_grijs,
@@ -1141,10 +1368,11 @@ mod tests {
 
     #[test]
     fn de_stenen_beginnen_een_eind_van_de_punt_en_stap_voor_stap_kost_duidelijk_meer() {
-        let raster = Raster::nieuw();
-        let top = *bits(raster.punt(raster.board.opposite_point(START_PUNT)))
+        let raster = Raster::gedeeld();
+        let board = Board::star();
+        let top = *bits(raster.punt(board.opposite_point(START_PUNT)))
             .iter()
-            .max_by_key(|&&v| hex_afstand(raster.board.coords(v), (0, 0)))
+            .max_by_key(|&&v| hex_afstand(board.coords(v), (0, 0)))
             .unwrap();
         for &((j, m, d), ref p) in jaar() {
             let ins = match p.moeilijkheid() {
@@ -1152,14 +1380,14 @@ mod tests {
                 Moeilijkheid::Moeilijk => &MOEILIJK,
             };
             for v in bits(p.start) {
-                let afstand = hex_afstand(raster.board.coords(v), raster.board.coords(top));
+                let afstand = hex_afstand(board.coords(v), board.coords(top));
                 assert!(
                     afstand >= ins.afstand,
                     "{j}-{m}-{d}: Steen op afstand {afstand}"
                 );
             }
             assert_eq!(p.start & p.doel, 0, "{j}-{m}-{d}");
-            let stap = naief(&raster, p.start, p.doel);
+            let stap = naief(raster, p.start, p.doel);
             assert!(
                 stap >= p.streefgetal() + ins.naief_extra,
                 "{j}-{m}-{d}: stap voor stap {stap}, Streefgetal {}",
@@ -1171,8 +1399,8 @@ mod tests {
         let stap = if cfg!(debug_assertions) { 90 } else { 30 };
         for (j, m, d) in datums(365).into_iter().step_by(stap) {
             let p = Puzzel::voor_datum(j, m, d).unwrap();
-            let echt = alleen_stappen(&raster, p.start, p.grijs, p.doel).expect("stappen kunnen");
-            assert!(echt >= naief(&raster, p.start, p.doel), "{j}-{m}-{d}");
+            let echt = alleen_stappen(raster, p.start, p.grijs, p.doel).expect("stappen kunnen");
+            assert!(echt >= naief(raster, p.start, p.doel), "{j}-{m}-{d}");
             assert!(
                 echt > p.streefgetal() + 2,
                 "{j}-{m}-{d}: {echt} tegen {}",

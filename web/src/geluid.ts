@@ -119,6 +119,31 @@ export function klanken(g: Gebeurtenis): Klank[] {
 type Spelend = { ctx: AudioContext };
 let spelend: Spelend | null = null;
 
+/** Zo lang na het laatste geluid (of de laatste aanraking) gaat de audio uit: een open audio-uitgang houdt de telefoon wakker. */
+export const STIL_NA_MS = 3000;
+/** Wij zetten de audio uit. Een `suspend` loopt nog even door, dus `ctx.state` alleen zegt dat niet. */
+let uitgezet = false;
+/** Tot wanneer er iets klinkt, in de tijd van de audio (`currentTime`). */
+let klinktTot = 0;
+let stilTimer: ReturnType<typeof setTimeout> | undefined;
+
+function zetStil(ctx: AudioContext) {
+  clearTimeout(stilTimer);
+  uitgezet = true;
+  void ctx.suspend().catch(() => {});
+}
+
+/** Zet de audio aan als hij uit staat (`suspended`, of op de iPhone `interrupted` na bijvoorbeeld een telefoontje), en plan het uitzetten. */
+function houdWakker(ctx: AudioContext) {
+  if (uitgezet || ctx.state !== "running") {
+    uitgezet = false;
+    // Komt het aanzetten pas door nadat wij hem weer uitzetten, dan gaat hij alsnog uit.
+    ctx.resume().then(() => uitgezet && zetStil(ctx), () => {});
+  }
+  clearTimeout(stilTimer);
+  stilTimer = setTimeout(() => zetStil(ctx), Math.max(0, klinktTot - ctx.currentTime) * 1000 + STIL_NA_MS);
+}
+
 function context(): AudioContext | null {
   if (spelend) return spelend.ctx;
   const Ctx = (globalThis as { AudioContext?: typeof AudioContext; webkitAudioContext?: typeof AudioContext }).AudioContext ??
@@ -140,12 +165,14 @@ const opDeAchtergrond = () => typeof document !== "undefined" && document.visibi
 /** Speel een gebeurtenis, tenzij Sound uit staat of de app op de achtergrond staat. */
 export function speelGeluid(g: Gebeurtenis, o: Opties = {}): void {
   if (!mag() || opDeAchtergrond()) return;
+  const lijst = klanken(g);
+  // Alleen trillen: daarvoor hoeft de audio niet aan.
+  if (lijst.length === 0) return;
   const ctx = context();
   if (!ctx) return;
-  if (ctx.state === "suspended") void ctx.resume().catch(() => {});
   const nu = ctx.currentTime;
   const factor = o.tegenstander ? TEGENSTANDER_VOLUME : 1;
-  for (const k of klanken(g)) {
+  for (const k of lijst) {
     const osc = ctx.createOscillator();
     const gain = ctx.createGain();
     const t0 = nu + k.start;
@@ -160,7 +187,9 @@ export function speelGeluid(g: Gebeurtenis, o: Opties = {}): void {
     gain.connect(ctx.destination);
     osc.start(t0);
     osc.stop(t0 + k.duur + 0.02);
+    klinktTot = Math.max(klinktTot, t0 + k.duur + 0.02);
   }
+  houdWakker(ctx);
 }
 
 if (typeof document !== "undefined") {
@@ -168,16 +197,17 @@ if (typeof document !== "undefined") {
   const ontgrendel = () => {
     if (mag()) {
       const ctx = context();
-      if (ctx?.state === "suspended") void ctx.resume().catch(() => {});
+      if (ctx) houdWakker(ctx);
     }
   };
   document.addEventListener("pointerdown", ontgrendel, { passive: true });
   document.addEventListener("keydown", ontgrendel, { passive: true });
-  // Op de achtergrond: niets spelen en de audio pauzeren.
+  // Op de achtergrond: niets spelen en de audio pauzeren. Terug in beeld gaat hij pas weer aan bij het volgende geluid of de volgende
+  // aanraking, of als er nog een stuk van een geluid over was.
   document.addEventListener("visibilitychange", () => {
     if (!spelend) return;
-    if (opDeAchtergrond()) void spelend.ctx.suspend().catch(() => {});
-    else if (mag()) void spelend.ctx.resume().catch(() => {});
+    if (opDeAchtergrond()) zetStil(spelend.ctx);
+    else if (mag() && klinktTot > spelend.ctx.currentTime) houdWakker(spelend.ctx);
   });
 }
 

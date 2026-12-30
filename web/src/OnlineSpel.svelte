@@ -22,7 +22,7 @@
   import { beurtTekst, potjeTafel, tijdOpJade } from "./potjetafel";
   import { haalRanglijst, type Bericht, type Stand } from "./online";
   import { beweging as bewegingVan, bewegingDuur, type Beweging } from "./spelers";
-  import { lokaleDeadline } from "./denktijd";
+  import { denktijdKlok, lokaleDeadline } from "./denktijd";
   import { meldNieuwePrestaties, neemBasis } from "./prestaties";
   import { t } from "./taal.svelte";
 
@@ -159,11 +159,9 @@
   // met My games, Resign en Done. De Denktijd loopt in hele seconden: het plaatje van de aanwijzer wisselt dan maar eens per seconde.
   let nu = $state(Date.now());
   const telt = $derived(deadline !== null && stand.denktijd_s != null && !stand.afgelopen);
-  $effect(() => {
-    if (!telt) return;
-    nu = Date.now();
-    const klokje = setInterval(() => (nu = Date.now()), 1000);
-    return () => clearInterval(klokje);
+  // Vóór de tafel (`pre`): bij een nieuwe beurt rekent die meteen met de tijd van nu, en gaat er maar één plaatje naar Bevy.
+  $effect.pre(() => {
+    if (telt && deadline !== null) return denktijdKlok(deadline, (t) => (nu = t));
   });
   const breed = $derived(isBreed());
   /** Breed scherm: waar de plaat van de Chat naast het bord ligt (de Chat ligt er altijd open op). */
@@ -229,7 +227,7 @@
     const eigen = untrack(() => stand.laatste_zet?.plek === mijnPlek);
     meldBeweging(b, { tegenstander: !eigen });
   });
-  // Een nieuwe Prestatie (taak 174): na mijn eigen Zet en na het einde van het Potje vraagt de app de server wat er bij kwam.
+  // Een nieuwe Prestatie (taak 174): bij een mogelijke Prestatie na mijn Zet en bij het einde van het Potje vraagt de app de server wat er bij kwam.
   // Bij het openen telt alles wat de server al heeft als bekend, dus ook een Potje dat al klaar was geeft geen balkje.
   onMount(() => void neemBasis(sleutel, ikId));
   let prestatieVersie = untrack(() => stand.versie);
@@ -242,7 +240,7 @@
     const eindeNu = afgelopen && !prestatieAfgelopen;
     prestatieVersie = Math.max(prestatieVersie, v);
     prestatieAfgelopen = afgelopen;
-    if (nieuw || eindeNu) void meldNieuwePrestaties(untrack(() => sleutel), untrack(() => ikId));
+    if (eindeNu || (nieuw && stand.prestatie_mogelijk !== false)) void meldNieuwePrestaties(untrack(() => sleutel), untrack(() => ikId));
   });
   // Ik ben aan de beurt geworden terwijl de app open is: één duidelijke korte trilling, na de Zet van de tegenstander.
   // Niet bij het openen van een Potje waarin ik al aan de beurt ben.

@@ -26,7 +26,7 @@ mod materiaal;
 mod webgl2;
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
@@ -37,6 +37,7 @@ use bevy::core_pipeline::tonemapping::{DebandDither, Tonemapping};
 use bevy::light::cluster::ClusterConfig;
 use bevy::light::{
     DirectionalLightShadowMap, GlobalAmbientLight, NotShadowCaster, NotShadowReceiver,
+    PointLightShadowMap,
 };
 use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::prelude::*;
@@ -54,6 +55,7 @@ use crate::kies::{self, Wijzer};
 use crate::lak;
 use crate::overgang::{self, Hup, Komst};
 use crate::pion::{self, ZAKT};
+use crate::plaatjes::{Plaat, Plaatjes, zet_plaat};
 use crate::steen;
 use crate::textuur;
 use crate::vakken::{Indeling, doelvakje};
@@ -109,19 +111,6 @@ const PLAATJES_GEDULD: f64 = 6.0;
 /// camera wacht, kost een beeld bijna niets en kan de browser de plaatjes uitpakken. Bij 1 s kwam soms een plaatje net te
 /// laat en volgde een tweede ronde shaders (1,4 s op een trage telefoon).
 const PLAATJES_EERST: f64 = 2.0;
-/// De plaatjes die elk bord nodig heeft, en per bord die van het speelveld.
-const PLAATJES: [&str; 9] = [
-    "tafel_kleur",
-    "tafel_normaal",
-    "tafel_ruw",
-    "rand_kleur",
-    "rand_normaal",
-    "beslag_kleur",
-    "beslag_normaal",
-    "omgeving_glans",
-    "omgeving_licht",
-];
-const VELD_PLAATJES: [&str; 3] = ["kleur", "normaal", "orm"];
 
 /// Berichten van TypeScript, opgehaald bij het volgende beeld.
 #[derive(Default)]
@@ -146,7 +135,7 @@ struct Post {
     /// De voorwerpen op de tafel (`voorwerp::VELDEN` getallen per voorwerp).
     voorwerpen: Option<Vec<f32>>,
     /// Het plaatje van een voorwerp: nummer, breedte, hoogte, beeldpunten (RGBA).
-    platen: Vec<(usize, u32, u32, Vec<u8>)>,
+    platen: Vec<Plaat>,
     /// Een voorwerp indrukken of loslaten.
     druk: Vec<(usize, bool)>,
     /// Een kraal van het telraam: voorwerp, deel (0 of 1), aan.
@@ -216,7 +205,6 @@ pub fn start(canvas: String, eenvoudig: bool) -> Result<(), JsValue> {
     if GESTART.replace(true) {
         return Err("the 3D board is already running".into());
     }
-    let wacht = UpdateMode::reactive_low_power(Duration::from_secs(30));
     let mut app = App::new();
     app.insert_resource(Kwaliteit { eenvoudig })
         .insert_resource(ClearColor(ACHTERGROND))
@@ -224,11 +212,10 @@ pub fn start(canvas: String, eenvoudig: bool) -> Result<(), JsValue> {
             brightness: 0.0,
             ..default()
         })
+        // De schijnwerper gebruikt de eerste kaart. Zonder puntlicht reserveert Bevy toch zes vlakken.
         .insert_resource(DirectionalLightShadowMap { size: 2048 })
-        .insert_resource(WinitSettings {
-            focused_mode: wacht,
-            unfocused_mode: wacht,
-        })
+        .insert_resource(PointLightShadowMap { size: 1 })
+        .insert_resource(ruststand(30.0))
         .add_plugins(DefaultPlugins.set(WindowPlugin {
             primary_window: Some(Window {
                 canvas: Some(canvas),
@@ -448,7 +435,7 @@ pub fn zet_voorwerpen(lijst: Vec<f32>) {
 /// RGBA, rij voor rij van boven, zoals `Plaat.beeldpunten` uit `web/src/knopplaten`. Elke maat mag.
 #[wasm_bindgen]
 pub fn zet_voorwerp_plaat(nummer: u32, breedte: u32, hoogte: u32, data: Vec<u8>) {
-    post(|p| p.platen.push((nummer as usize, breedte, hoogte, data)));
+    post(|p| zet_plaat(&mut p.platen, (nummer as usize, breedte, hoogte, data)));
 }
 
 /// Zet voorwerp `nummer` op een andere plek (x, z in vakken, zoals in `zet_voorwerpen`), zonder de lijst en de
@@ -537,8 +524,8 @@ struct Spel {
 struct Lakken {
     /// De tafel ligt in de vaste laag (taak 190): hij zoomt niet mee met het bord.
     tafel: Handle<VastMateriaal>,
-    /// Het speelveld van het Sterbord en van het Vierkant bord.
-    veld: [Handle<StandardMaterial>; 2],
+    /// Eén materiaal voor het actieve speelveld.
+    veld: Handle<StandardMaterial>,
     gat: Handle<StandardMaterial>,
     /// De rand: bovenkant (gesneden rood lak), binnenkant (glad rood lak), buitenkant (zwart lak).
     rood: Handle<StandardMaterial>,
@@ -552,9 +539,7 @@ struct Lakken {
 #[derive(Resource)]
 struct Bevy {
     lak: Lakken,
-    /// De plaatjes die er zijn, op naam, en welke namen al binnen zijn (ook als ze mislukten).
-    plaatjes: HashMap<String, Handle<Image>>,
-    ontvangen: HashSet<String>,
+    plaatjes: Plaatjes<Handle<Image>>,
     /// Per Speler het materiaal van zijn Stenen.
     steen: Vec<Handle<StandardMaterial>>,
     /// Hoeveel de omgeving meetelt bij een glanzende en bij een matte Steen (1 bij 1 beeldpunt).
@@ -715,6 +700,10 @@ fn effen(kleur: u32, ruw: f32, metaal: f32) -> StandardMaterial {
     }
 }
 
+fn veldlak() -> StandardMaterial {
+    effen(0x430a0c, 0.12, 0.0)
+}
+
 /// Een vlek of tekening zonder licht, met de kleur `kleur` en een doorzichtigheid uit het plaatje.
 fn vlek_materiaal(kleur: u32, sterk: f32, textuur: Handle<Image>) -> StandardMaterial {
     StandardMaterial {
@@ -765,10 +754,7 @@ fn opzetten(
             base: effen(0x0d1018, 0.6, 0.0),
             extension: Vast::nieuw(Vast::ACHTER),
         }),
-        veld: [
-            standaard.add(effen(0x430a0c, 0.12, 0.0)),
-            standaard.add(effen(0x430a0c, 0.12, 0.0)),
-        ],
+        veld: standaard.add(veldlak()),
         gat: standaard.add(StandardMaterial {
             double_sided: true,
             cull_mode: None,
@@ -946,8 +932,7 @@ fn opzetten(
     ];
     let mut bevy = Bevy {
         lak,
-        plaatjes: HashMap::new(),
-        ontvangen: HashSet::new(),
+        plaatjes: Plaatjes::nieuw(),
         steen: Vec::new(),
         omgeving_steen,
         contact,
@@ -1092,6 +1077,14 @@ fn naar_mesh(m: lak::Deel, kleuren: bool) -> Mesh {
     }
 }
 
+fn ruststand(seconden: f64) -> WinitSettings {
+    let wacht = UpdateMode::reactive_low_power(Duration::from_secs_f64(seconden));
+    WinitSettings {
+        focused_mode: wacht,
+        unfocused_mode: wacht,
+    }
+}
+
 /// Zet de camera aan als de plaatjes van het bord er zijn, of na `PLAATJES_EERST`. Daarna telt het bord zijn beelden opnieuw:
 /// de shaders komen pas vanaf nu in de wachtrij.
 fn camera_aan(
@@ -1099,6 +1092,7 @@ fn camera_aan(
     bevy: Res<Bevy>,
     tijd: Res<Time<Real>>,
     mut camera: Query<&mut bevy::camera::Camera, With<Camera3d>>,
+    mut rust: ResMut<WinitSettings>,
 ) {
     let Ok(mut cam) = camera.single_mut() else {
         return;
@@ -1107,9 +1101,14 @@ fn camera_aan(
         return;
     }
     let wacht = tijd.elapsed_secs_f64() - spel.gebouwd;
-    if plaatjes_klaar(&bevy, spel.indeling.vierkant) || wacht > PLAATJES_EERST {
+    if bevy.plaatjes.klaar() || wacht >= PLAATJES_EERST {
         cam.is_active = true;
         spel.beelden = 0;
+        *rust = ruststand(30.0);
+    } else {
+        // Elk plaatje wekt Bevy via post(). Winit houdt daarnaast één wekker aan voor
+        // het geval er geen plaatje meer komt. Dezelfde stand verzet die wekker niet.
+        *rust = ruststand(PLAATJES_EERST);
     }
 }
 
@@ -1162,16 +1161,23 @@ fn lees_post(
         kleuren_anders = true;
     }
 
+    // De bordkeuze en de eerste plaatjes kunnen in hetzelfde beeld aankomen.
+    if let Some((vierkant, _)) = post.bord
+        && bevy.plaatjes.wissel(vierkant)
+        && let Some(mut veld) = standaard.get_mut(&bevy.lak.veld)
+    {
+        // Laat ook de verwijzingen in het materiaal los, inclusief de gedeelde ORM-kaart.
+        *veld = veldlak();
+    }
     if !post.plaatjes.is_empty() {
         for (naam, breedte, hoogte, data) in post.plaatjes {
-            bevy.ontvangen.insert(naam.clone());
-            if let Some(h) = maak_plaatje(&naam, breedte, hoogte, data) {
-                bevy.plaatjes.insert(naam, images.add(h));
-            }
+            bevy.plaatjes.ontvang(naam, |naam| {
+                maak_plaatje(naam, breedte, hoogte, data).map(|h| images.add(h))
+            });
         }
         pas_plaatjes_toe(bevy, &mut standaard, &mut vaste);
-        let glans = bevy.plaatjes.get("omgeving_glans").cloned();
-        let licht = bevy.plaatjes.get("omgeving_licht").cloned();
+        let glans = bevy.plaatjes.geef("omgeving_glans").cloned();
+        let licht = bevy.plaatjes.geef("omgeving_licht").cloned();
         if let (Some(glans), Some(licht), Ok(cam)) = (glans, licht, camera.single()) {
             commands.entity(cam).insert(EnvironmentMapLight {
                 diffuse_map: licht,
@@ -1392,7 +1398,7 @@ fn pas_plaatjes_toe(
     standaard: &mut Assets<StandardMaterial>,
     vaste: &mut Assets<VastMateriaal>,
 ) {
-    let p = |naam: &str| bevy.plaatjes.get(naam).cloned();
+    let p = |naam: &str| bevy.plaatjes.geef(naam).cloned();
     if let Some(mut v) = vaste.get_mut(&bevy.lak.tafel) {
         let m = &mut v.base;
         if let Some(k) = p("tafel_kleur") {
@@ -1407,20 +1413,19 @@ fn pas_plaatjes_toe(
             m.occlusion_texture = Some(r);
         }
     }
-    for (i, naam) in ["ster", "vierkant"].into_iter().enumerate() {
-        if let Some(mut m) = standaard.get_mut(&bevy.lak.veld[i]) {
-            if let Some(k) = p(&format!("{naam}_kleur")) {
-                m.base_color = Color::WHITE;
-                m.base_color_texture = Some(k);
-            }
-            m.normal_map_texture = p(&format!("{naam}_normaal"));
-            if let Some(orm) = p(&format!("{naam}_orm")) {
-                // Rood: holte, groen: ruwheid, blauw: metaal (het goud), zoals glTF.
-                m.perceptual_roughness = 1.0;
-                m.metallic = 1.0;
-                m.metallic_roughness_texture = Some(orm.clone());
-                m.occlusion_texture = Some(orm);
-            }
+    if let Some(mut m) = standaard.get_mut(&bevy.lak.veld) {
+        let [kleur, normaal, orm] = bevy.plaatjes.veld();
+        if let Some(k) = p(kleur) {
+            m.base_color = Color::WHITE;
+            m.base_color_texture = Some(k);
+        }
+        m.normal_map_texture = p(normaal);
+        if let Some(orm) = p(orm) {
+            // Rood: holte, groen: ruwheid, blauw: metaal (het goud), zoals glTF.
+            m.perceptual_roughness = 1.0;
+            m.metallic = 1.0;
+            m.metallic_roughness_texture = Some(orm.clone());
+            m.occlusion_texture = Some(orm);
         }
     }
     for (materiaal, naam) in [(&bevy.lak.rood, "rand"), (&bevy.lak.beslag, "beslag")] {
@@ -1432,15 +1437,6 @@ fn pas_plaatjes_toe(
             m.normal_map_texture = p(&format!("{naam}_normaal"));
         }
     }
-}
-
-/// Zijn alle plaatjes van dit bord binnen (of mislukt)?
-fn plaatjes_klaar(bevy: &Bevy, vierkant: bool) -> bool {
-    let veld = if vierkant { "vierkant" } else { "ster" };
-    PLAATJES.iter().all(|n| bevy.ontvangen.contains(*n))
-        && VELD_PLAATJES
-            .iter()
-            .all(|n| bevy.ontvangen.contains(&format!("{veld}_{n}")))
 }
 
 /// Slepen, loslaten en een Zet die niet mag.
@@ -1526,7 +1522,7 @@ fn bouw_bord(
     let delen = [
         (
             lak::veld(v, &indeling.vakken),
-            bevy.lak.veld[v as usize].clone(),
+            bevy.lak.veld.clone(),
             false,
         ),
         (lak::gaten(v, &indeling.vakken), bevy.lak.gat.clone(), true),
@@ -1874,6 +1870,7 @@ fn veer(til: &mut f32, snel: &mut f32, doel: f32, dt: f32, minder: bool) -> bool
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)] // Bevy-systeem.
 fn stenen_bijwerken(
+    camera: Query<&bevy::camera::Camera, With<Camera3d>>,
     mut spel: ResMut<Spel>,
     bevy: Res<Bevy>,
     kijk: Res<Kijk>,
@@ -1890,6 +1887,9 @@ fn stenen_bijwerken(
     mut standaard: ResMut<Assets<StandardMaterial>>,
     mut redraw: MessageWriter<RequestRedraw>,
 ) {
+    if !camera.single().is_ok_and(|cam| cam.is_active) {
+        return;
+    }
     let spel = &mut *spel;
     let dt = tijd.delta_secs().min(0.05);
     let nu = tijd.elapsed_secs_f64();
@@ -1897,8 +1897,7 @@ fn stenen_bijwerken(
     let mut bezig = false;
     spel.beelden = spel.beelden.saturating_add(1);
     if !KLAAR.get() && !bevy.stenen.is_empty() {
-        let plaatjes =
-            plaatjes_klaar(&bevy, spel.indeling.vierkant) || nu - spel.gebouwd > PLAATJES_GEDULD;
+        let plaatjes = bevy.plaatjes.klaar() || nu - spel.gebouwd > PLAATJES_GEDULD;
         let klaar = spel.beelden >= 8 && WACHTEND.load(Ordering::Relaxed) == 0 && plaatjes;
         KLAAR.set(klaar);
         bezig = true;
@@ -2366,6 +2365,14 @@ fn wortel_plek(v: &Voorwerp, draai: f32) -> Transform {
     Transform::from_xyz(m.x, lak::TAFEL_Y, m.y).with_rotation(Quat::from_rotation_y(draai))
 }
 
+fn stel_zicht_in(zicht: &mut Mut<Visibility>, soort: voorwerp::Soort, weg: f32) {
+    zicht.set_if_neq(if overgang::verborgen(soort, weg) {
+        Visibility::Hidden
+    } else {
+        Visibility::Inherited
+    });
+}
+
 /// Indrukken, de kralen van het telraam, voorwerpen die omhoog komen of wegzakken (UI-overgangen), en waar de voorwerpen op het
 /// scherm staan (voor de HTML-knoppen).
 #[allow(clippy::too_many_arguments, clippy::type_complexity)] // Bevy-systeem.
@@ -2375,7 +2382,7 @@ fn voorwerpen_bijwerken(
     kijk: Res<Kijk>,
     tijd: Res<Time<Real>>,
     klok: Res<Klok>,
-    mut wortels: Query<&mut Transform, (With<VoorwerpWortel>, Without<Kraal>)>,
+    mut wortels: Query<(&mut Transform, &mut Visibility), (With<VoorwerpWortel>, Without<Kraal>)>,
     mut kralen: Query<(&Kraal, &mut Transform), Without<VoorwerpWortel>>,
     mut vaste: ResMut<Assets<VastMateriaal>>,
     mut redraw: MessageWriter<RequestRedraw>,
@@ -2402,9 +2409,10 @@ fn voorwerpen_bijwerken(
         else {
             continue;
         };
-        let Ok(mut t) = wortels.get_mut(e) else {
+        let Ok((mut t, mut zicht)) = wortels.get_mut(e) else {
             continue;
         };
+        stel_zicht_in(&mut zicht, v.soort, weg);
         let Some(d) = tafel.druk.get_mut(nummer) else {
             continue;
         };
@@ -2464,7 +2472,8 @@ fn voorwerpen_bijwerken(
         .vertrek
         .retain_mut(|w| match overgang::gaat((nu - w.begin) as f32) {
             Some(h) => {
-                if let Ok(mut t) = wortels.get_mut(w.wortel) {
+                if let Ok((mut t, mut zicht)) = wortels.get_mut(w.wortel) {
+                    stel_zicht_in(&mut zicht, w.voorwerp.soort, weg);
                     let mut plek = wortel_plek(&w.voorwerp, kijk.toon_draai);
                     let zak = if overgang::zakt_weg(w.voorwerp.soort) {
                         zakt

@@ -2,7 +2,7 @@ import { haalPrestaties, type PrestatieId } from "./online";
 import { meld } from "./geluid";
 
 /**
- * Het balkje bij een nieuwe Prestatie (taak 174). Na een Zet, na het einde van een Potje en na de Dagelijkse puzzel
+ * Het balkje bij een nieuwe Prestatie (taak 174). Na een mogelijke Prestatie bij een Zet, na het einde van een Potje en na de Dagelijkse puzzel
  * vraagt de app de server om de Prestaties (`GET /api/prestaties`) en vergelijkt die met wat de Speler al kende.
  * Wat nieuw is, krijgt één balkje (en geluid en een tik). Zo werkt het voor elke Prestatie die de server meldt,
  * ook de nieuwe van later, zonder dat de app de regels van een Prestatie kent.

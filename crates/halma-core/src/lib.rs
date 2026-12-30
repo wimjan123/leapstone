@@ -8,6 +8,7 @@
 //! - Onderaan: `Potje` en `DagelijksePuzzel`, dunne lagen met simpele getallen en lijsten voor WebAssembly.
 
 pub mod board;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod cijfers;
 pub mod computer;
 pub mod game;

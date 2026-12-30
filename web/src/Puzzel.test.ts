@@ -6,6 +6,7 @@ import App from "./App.svelte";
 import Puzzel from "./Puzzel.svelte";
 import { wisPrestatiebalk } from "./prestaties";
 import { NepServer } from "./nep-server";
+import { zetInBeeld } from "./test-zicht";
 import { PUZZEL_OPSLAG, datumVan, gisteren, huidigeReeks, leesOpslag, registreerOplossing } from "./puzzel";
 
 // Het 3D-bord als nep: jsdom kent geen WebGL, en er is alleen nog de tafel (feature 251).
@@ -232,6 +233,26 @@ test("om middernacht komt de puzzel van de nieuwe dag", async () => {
   const oud = stenen();
   await vi.advanceTimersByTimeAsync(2000);
   expect(stenen()).not.toEqual(oud);
+});
+
+test("een telefoon die over middernacht heen sliep, toont de nieuwe puzzel zodra de app weer in beeld komt", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+  vi.setSystemTime(new Date(2026, 10, 12, 22, 0, 0));
+  render(Puzzel, { terug: vi.fn() });
+  const oud = stenen();
+  zetInBeeld(false);
+  // Slapen: de klok gaat door, de timers staan stil.
+  vi.setSystemTime(new Date(2026, 10, 13, 7, 0, 0));
+  expect(stenen()).toEqual(oud);
+  zetInBeeld(true);
+  await vi.advanceTimersByTimeAsync(0);
+  const morgen = stenen();
+  expect(morgen).not.toEqual(oud);
+  // De volgende middernacht telt vanaf nu: over 17 uur, niet over de 2 uur van gisteravond.
+  await vi.advanceTimersByTimeAsync(16 * 3_600_000);
+  expect(stenen()).toEqual(morgen);
+  await vi.advanceTimersByTimeAsync(3_600_000 + 1000);
+  expect(stenen()).not.toEqual(morgen);
 });
 
 test("in het menu staat Puzzle of the day en opent het scherm", async () => {

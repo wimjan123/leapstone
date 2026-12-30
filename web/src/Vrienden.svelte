@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { onDestroy, onMount } from "svelte";
   import {
     ApiFout,
     UITDAGING_POLL_MS,
@@ -94,9 +94,15 @@
   /** De vriend die "Not now" zei (Decline, of 5 minuten zonder antwoord). */
   let nietNu = $state("");
 
+  // Een antwoord dat pas komt als dit scherm al weg is, doet niets meer (geen Potje openen terwijl de Speler ergens anders is).
+  let weg = false;
+  onDestroy(() => (weg = true));
+
   async function laad(stil = false) {
     try {
-      lijst = await haalVrienden(sleutel);
+      const nieuw = await haalVrienden(sleutel);
+      if (weg) return;
+      lijst = nieuw;
       fout = "";
       // Een Uitdaging van jou die nog openstaat (ook na terugkomen in dit scherm): blijf op het antwoord wachten.
       if (!wachtend && lijst.uitgedaagd.length > 0) {
@@ -105,20 +111,39 @@
         wachtend = { id: groep, naam: namen.join(", "), rol: "uitdager" };
       }
     } catch (e) {
+      if (weg) return;
       if (e instanceof ApiFout && e.status === 401) return verlopen();
       if (!stil) fout = tekstVan(e);
     }
   }
 
-  onMount(() => laad());
-
-  // Kijk steeds of er een Uitdaging bij kwam of een antwoord op de jouwe.
-  $effect(() => {
-    const timer = setInterval(async () => {
+  // Laad de lijst en kijk daarna steeds of er een Uitdaging bij kwam of een antwoord op de jouwe. De volgende keer telt pas vanaf
+  // het antwoord op de vorige, dus er zijn er nooit twee tegelijk onderweg. Niet in beeld: niets; terug in beeld: meteen kijken.
+  onMount(() => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let onderweg = false;
+    const kijk = async (werk: () => Promise<void>) => {
+      if (onderweg) return;
+      clearTimeout(timer);
+      onderweg = true;
+      await werk();
+      onderweg = false;
+      if (!weg && document.visibilityState !== "hidden") timer = setTimeout(kijk, UITDAGING_POLL_MS, opnieuw);
+    };
+    const opnieuw = async () => {
       await volgUitdaging();
-      await laad(true);
-    }, UITDAGING_POLL_MS);
-    return () => clearInterval(timer);
+      if (!weg) await laad(true);
+    };
+    const opZicht = () => {
+      if (document.visibilityState === "hidden") clearTimeout(timer);
+      else void kijk(opnieuw);
+    };
+    void kijk(laad);
+    document.addEventListener("visibilitychange", opZicht);
+    return () => {
+      clearTimeout(timer);
+      document.removeEventListener("visibilitychange", opZicht);
+    };
   });
 
   async function volgUitdaging() {
@@ -126,7 +151,7 @@
     if (!w) return;
     try {
       const nieuw = await haalUitdaging(sleutel, w.id);
-      if (wachtend?.id !== w.id) return;
+      if (weg || wachtend?.id !== w.id) return;
       if (nieuw.status === "accepted" && nieuw.potje) {
         wachtend = null;
         stand = null;
@@ -145,6 +170,7 @@
         stand = nieuw;
       }
     } catch (e) {
+      if (weg) return;
       if (e instanceof ApiFout && e.status === 401) return verlopen();
       // De Uitdaging is er niet meer (de vriend blokkeerde jou, de uitdager trok haar in, of je haalde de ander weg): niet meer wachten.
       if (e instanceof ApiFout && e.status === 404 && wachtend?.id === w.id) {
@@ -220,6 +246,7 @@
     fout = "";
     try {
       const potje = await accepteerUitdaging(sleutel, u.id);
+      if (weg) return;
       if (potje) return openPotje(potje);
       // Bij meer vrienden begint het Potje pas als iedereen accepteerde: wacht op de anderen.
       if (lijst) lijst = { ...lijst, uitdagingen: lijst.uitdagingen.filter((x) => x.id !== u.id) };
@@ -254,6 +281,7 @@
     fout = "";
     try {
       const potje = await startUitdaging(sleutel, w.id, keuze);
+      if (weg) return;
       wachtend = null;
       stand = null;
       openPotje(potje);

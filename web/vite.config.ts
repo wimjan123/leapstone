@@ -65,6 +65,16 @@ function zonderAppBanner(app: boolean): Plugin {
   };
 }
 
+// In de native app zitten de bestanden van web/public niet (`publicDir` hieronder). Tauri geeft voor een bestand dat ontbreekt index.html
+// terug, dus de webview zou voor elk icoon de hele pagina ophalen. Een native app gebruikt deze iconen niet. Alleen weghalen is niet genoeg:
+// zonder icoon vraagt Chromium zelf om /favicon.ico. Een leeg icoon (`data:,`) houdt dat tegen.
+function zonderIconen(app: boolean): Plugin {
+  return {
+    name: "leapstone-geen-iconen",
+    transformIndexHtml: { order: "pre", handler: (html) => (app ? html.replace(/<link rel="apple-touch-icon"[^>]*>\s*/, "").replace(/<link rel="icon"[^>]*>/, '<link rel="icon" href="data:," />') : html) },
+  };
+}
+
 const env = (globalThis as { process?: { env: Record<string, string | undefined> } }).process?.env ?? {};
 
 // Zonder het wasm-pakket falen alle tests en de dev-server met een verwarrende importfout; zeg direct wat te doen.
@@ -155,6 +165,7 @@ export default defineConfig(({ mode }) => ({
     svelte(),
     speladres(mode === "app"),
     zonderAppBanner(mode === "app"),
+    zonderIconen(mode === "app"),
     wasmGeperst(mode === "app"),
     mode !== "app" && VitePWA({
       registerType: "autoUpdate",
@@ -217,6 +228,8 @@ export default defineConfig(({ mode }) => ({
       },
     }),
   ],
+  // web/public is de website (Landingspagina-beelden, spelregels, gidsen, 23 MB): niets daarvan hoort in de native app.
+  publicDir: mode === "app" ? false : "public",
   // Keep .wasm and .woff2 as separate files; inline zijde.webp so the first screen needs no extra texture request.
   build: {
     rollupOptions: {
