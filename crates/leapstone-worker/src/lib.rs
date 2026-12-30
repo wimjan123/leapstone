@@ -1,6 +1,7 @@
 //! De server van Leapstone als Cloudflare Worker.
 //!
-//! - `/api/*` gaat naar één Durable Object met SQLite: daar staat alle opslag (`halma-opslag`).
+//! - `/api/gezond`, `/api/vaste-zinnen` en `/api/push/sleutel` beantwoordt de Worker zelf.
+//! - De andere API-verzoeken gaan naar één Durable Object met SQLite (`halma-opslag`).
 //! - `/api/potjes/{id}/live` is een WebSocket die het Durable Object laat slapen (`live.rs`).
 //! - Een alarm van het Durable Object slaat een beurt over als de Denktijd op is.
 //! - `/.well-known/assetlinks.json` en `/.well-known/apple-app-site-association` maakt de Worker zelf.

@@ -55,9 +55,10 @@ pub fn html_met_charset(content_type: Option<&str>) -> Option<&'static str> {
 /// De bewaartijd die de Worker op een antwoord uit de static assets zet, of `None` als het antwoord blijft zoals het is.
 /// Een bestand in `/assets/` krijgt een jaar bewaartijd uit `web/public/_headers`; dat geldt ook voor een 404 op dat adres, en dan blijft een
 /// bestand dat vlak na een uitrol nog niet overal klaarstond tot een jaar kapot, in de cache van Cloudflare en van de browser (taak 291).
-/// Alleen een gelukt antwoord mag lang bewaard worden; elke fout op `/assets/` krijgt `no-store`.
+/// Hetzelfde geldt voor de mappen waarvan de bestanden een week mee mogen.
 pub fn bewaartijd_van_fout(pad: &str, status: u16) -> Option<&'static str> {
-    (pad.starts_with("/assets/") && !(200..300).contains(&status) && status != 304).then_some("no-store")
+    let bewaard = ["/assets/", "/fonts/", "/badges/", "/rules/img/"].iter().any(|map| pad.starts_with(map));
+    (bewaard && !(200..300).contains(&status) && status != 304).then_some("no-store")
 }
 
 /// True als de assets niets vonden en de Worker de pagina 404.html moet geven (met status 404): elk adres behalve `/assets/`
@@ -127,7 +128,9 @@ mod tests {
     #[test]
     fn een_fout_op_assets_wordt_niet_lang_bewaard() {
         for status in [404, 500, 403, 301, 307] {
-            assert_eq!(bewaartijd_van_fout("/assets/index-abc.js", status), Some("no-store"), "{status}");
+            for pad in ["/assets/index-abc.js", "/fonts/a.woff2", "/badges/app.png", "/rules/img/a.svg"] {
+                assert_eq!(bewaartijd_van_fout(pad, status), Some("no-store"), "{pad} {status}");
+            }
         }
         for status in [200, 206, 304] {
             assert_eq!(bewaartijd_van_fout("/assets/index-abc.js", status), None, "{status}");

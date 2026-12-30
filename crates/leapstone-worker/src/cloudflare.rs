@@ -35,6 +35,22 @@ const APNS_SLEUTEL_SECRET: &str = "APPLE_APNS_PRIVATE_KEY";
 /// Worker-secret met de sleutel van de beheerpagina `/beheer`. Zonder bestaat die pagina niet.
 const BEHEER_SECRET: &str = "LEAPSTONE_BEHEER_SLEUTEL";
 
+fn lees_vapid(env: &Env) -> Option<Rc<Vapid>> {
+    env.secret(VAPID_SECRET).ok().and_then(|s| match Vapid::van_geheim_b64(&s.to_string()) {
+        Ok(v) => Some(Rc::new(v)),
+        Err(e) => {
+            console_error!("VAPID-sleutel ongeldig: {e}");
+            None
+        }
+    })
+}
+
+fn openbaar_json(inhoud: &serde_json::Value, bewaartijd: &str) -> worker::Result<Response> {
+    let mut r = Response::from_json(inhoud)?;
+    r.headers_mut().set("Cache-Control", bewaartijd)?;
+    Ok(r)
+}
+
 #[event(fetch)]
 async fn fetch(req: Request, env: Env, _ctx: Context) -> worker::Result<Response> {
     let url = req.url()?;
@@ -47,7 +63,7 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> worker::Result<Response
     let pad = url.path().to_string();
     let antwoord = afhandelen(req, env).await?;
     let mut extra: Vec<(&str, &str)> = Vec::new();
-    // Een fout op /assets/* mag niet lang bewaard worden (taak 291): de _headers geven ook een 404 een jaar bewaartijd.
+    // De bewaartijd uit _headers geldt ook bij een fout op dat adres (taak 291).
     if let Some(tijd) = spel::bewaartijd_van_fout(&pad, antwoord.status_code()) {
         extra.push(("Cache-Control", tijd));
     }
@@ -81,11 +97,11 @@ async fn afhandelen(mut req: Request, env: Env) -> worker::Result<Response> {
         // Vingerafdrukken van het tekencertificaat van de Android-app, komma-gescheiden. Zonder: een lege lijst.
         let vingers = env.var("HALMA_ASSETLINKS_SHA256").map(|v| v.to_string()).unwrap_or_default();
         let vingers: Vec<String> = vingers.split(',').map(str::to_string).collect();
-        return Response::from_json(&halma_opslag::assetlinks_json(&vingers));
+        return openbaar_json(&halma_opslag::assetlinks_json(&vingers), "public, max-age=3600");
     }
     if pad == "/.well-known/apple-app-site-association" {
         // Zonder extensie: iOS wil dit adres precies zo, als JSON (from_json zet application/json).
-        return Response::from_json(&halma_opslag::apple_app_site_association_json());
+        return openbaar_json(&halma_opslag::apple_app_site_association_json(), "public, max-age=3600");
     }
     if beheer::is_beheer(&pad) {
         // De beheerpagina leest de opslag; het Durable Object controleert de sleutel. Eerst de teller per internetadres,
@@ -105,6 +121,15 @@ async fn afhandelen(mut req: Request, env: Env) -> worker::Result<Response> {
         }
         if let Some(weigering) = weiger(&req, &env).await? {
             return Ok(weigering);
+        }
+        let route = pad.strip_prefix("/api").unwrap_or(&pad);
+        if req.method() == Method::Get
+            && let Some((status, inhoud)) = api::openbaar(route, || lees_vapid(&env).map(|v| v.publiek_b64()))
+        {
+            let tijd = if status == 200 && route.trim_matches('/') != "gezond" { "public, max-age=86400" } else { "no-store" };
+            let mut r = openbaar_json(&inhoud, tijd)?.with_status(status);
+            zet_koppen(r.headers_mut(), api::cors_koppen(req.headers().get("Origin")?.as_deref(), false))?;
+            return Ok(r);
         }
         let stub = env.durable_object(OPSLAG)?.get_by_name(NAAM)?;
         if !grens::heeft_body(req.method().as_ref()) {
@@ -145,6 +170,7 @@ async fn afhandelen(mut req: Request, env: Env) -> worker::Result<Response> {
 fn weigering(req: &Request, status: u16, tekst: &str) -> worker::Result<Response> {
     let origin = req.headers().get("Origin")?;
     let mut r = Response::from_json(&serde_json::json!({ "fout": tekst }))?.with_status(status);
+    r.headers_mut().set("Cache-Control", "private, no-store")?;
     zet_koppen(r.headers_mut(), api::cors_koppen(origin.as_deref(), false))?;
     Ok(r)
 }
@@ -228,8 +254,9 @@ pub struct Opslagplaats {
     apns: Option<Rc<Apns>>,
     /// Het `sub` van VAPID: een adres waarop de pushdienst de beheerder kan vinden.
     subject: String,
-    /// Het alarm is sinds het wakker worden al eens gezet.
-    alarm_gezet: Cell<bool>,
+    /// Na het wakker worden is het opgeslagen alarm nog onbekend, ook als er geen deadline is.
+    alarm_bekend: Cell<bool>,
+    gepland_alarm: Cell<Option<i64>>,
     /// De sleutel van `/beheer`, uit een Worker-secret.
     beheer_sleutel: Option<String>,
 }
@@ -241,13 +268,7 @@ impl DurableObject for Opslagplaats {
             Ok(paar) => state.set_websocket_auto_response(&paar),
             Err(e) => console_error!("ping-antwoord instellen mislukt: {e:?}"),
         }
-        let vapid = env.secret(VAPID_SECRET).ok().and_then(|s| match Vapid::van_geheim_b64(&s.to_string()) {
-            Ok(v) => Some(Rc::new(v)),
-            Err(e) => {
-                console_error!("VAPID-sleutel ongeldig: {e}");
-                None
-            }
-        });
+        let vapid = lees_vapid(&env);
         let apns = match (env.secret(APNS_KEY_ID_SECRET), env.secret(APNS_SLEUTEL_SECRET)) {
             (Ok(id), Ok(pem)) => {
                 match Apns::van_pem(&id.to_string(), halma_opslag::APPLE_TEAM, halma_opslag::PAKKET, &pem.to_string()) {
@@ -265,7 +286,11 @@ impl DurableObject for Opslagplaats {
             .map(|v| v.to_string())
             .unwrap_or_else(|_| "https://leapstone.visser-william.workers.dev".into());
         let beheer_sleutel = env.secret(BEHEER_SECRET).ok().map(|s| s.to_string());
-        Opslagplaats { state, opslag: Rc::new(RefCell::new(None)), vapid, apns, subject, alarm_gezet: Cell::new(false), beheer_sleutel }
+        Opslagplaats {
+            state, opslag: Rc::new(RefCell::new(None)), vapid, apns, subject, beheer_sleutel,
+            alarm_bekend: Cell::new(false),
+            gepland_alarm: Cell::new(None),
+        }
     }
 
     async fn fetch(&self, mut req: Request) -> worker::Result<Response> {
@@ -294,9 +319,7 @@ impl DurableObject for Opslagplaats {
         let body = if matches!(methode, Method::Get | Method::Head) { Vec::new() } else { req.bytes().await? };
         if grens::body_te_groot(&body) {
             // Een verzoek zonder Content-Length (chunked) komt hier alsnog langs.
-            let mut r = Response::from_json(&serde_json::json!({ "fout": grens::TE_GROOT }))?.with_status(413);
-            zet_koppen(r.headers_mut(), api::cors_koppen(origin.as_deref(), false))?;
-            return Ok(r);
+            return weigering(&req, 413, grens::TE_GROOT);
         }
 
         let vapid = self.vapid.as_deref();
@@ -314,7 +337,7 @@ impl DurableObject for Opslagplaats {
             Ok(a) => a,
             Err(f) => {
                 console_error!("opslag openen mislukt: {f:?}");
-                return Ok(Response::from_json(&serde_json::json!({ "fout": f.antwoord().1 }))?.with_status(500));
+                return weigering(&req, 500, &f.antwoord().1);
             }
         };
         if let Some(t) = &antwoord.log {
@@ -325,8 +348,11 @@ impl DurableObject for Opslagplaats {
         if let Some(speler_id) = antwoord.sluit_speler {
             self.sluit_verbindingen_van(speler_id);
         }
-        self.verwerk(gebeurtenissen).await;
-        if !self.alarm_gezet.get() {
+        // Bij stoppen kan de laatste wachtende verdwijnen zonder nieuwe stand.
+        let herplan = gebeurtenissen.iter().any(Gebeurtenis::wijzigt_alarm)
+            || (methode == Method::Delete && (pad.starts_with("/snel/") || pad.trim_end_matches('/') == "/spelers/mij"));
+        self.verwerk(gebeurtenissen);
+        if herplan || !self.alarm_bekend.get() {
             self.plan_alarm().await;
         }
         let mut r = match &antwoord.json {
@@ -334,6 +360,7 @@ impl DurableObject for Opslagplaats {
             None => Response::empty()?,
         }
         .with_status(antwoord.status);
+        r.headers_mut().set("Cache-Control", "private, no-store")?;
         zet_koppen(r.headers_mut(), api::cors_koppen(origin.as_deref(), false))?;
         Ok(r)
     }
@@ -357,6 +384,7 @@ impl DurableObject for Opslagplaats {
         match self.met_opslag(|o| live::meld_aan(o, potje_id, &tekst)).and_then(|r| r) {
             Ok((aangemeld, eerste)) => {
                 ws.serialize_attachment(aangemeld)?;
+                self.plan_alarm().await;
                 ws.send_with_str(eerste)?;
                 self.sluit_te_veel_van(aangemeld.speler_id);
             }
@@ -383,9 +411,12 @@ impl DurableObject for Opslagplaats {
 
     /// De Denktijd van een of meer Potjes is op.
     async fn alarm(&self) -> worker::Result<Response> {
+        // Het afgaande alarm is verbruikt. Een volgende Zet kan dezelfde deadline hebben.
+        self.gepland_alarm.set(None);
+        self.alarm_bekend.set(true);
         self.sluit_zonder_inlog();
         match self.met_opslag(live::tik).and_then(|r| r) {
-            Ok(g) => self.verwerk(g).await,
+            Ok(g) => self.verwerk(g),
             Err(f) => console_error!("beurt overslaan mislukt: {f:?}"),
         }
         self.plan_alarm().await;
@@ -487,9 +518,8 @@ impl Opslagplaats {
             .collect()
     }
 
-    /// Stuurt de gebeurtenissen naar de live verbindingen, verstuurt Meldingen op de achtergrond en
-    /// zet het alarm opnieuw als er een nieuwe stand is.
-    async fn verwerk(&self, gebeurtenissen: Vec<Gebeurtenis>) {
+    /// Stuurt de gebeurtenissen naar de live verbindingen en verstuurt Meldingen op de achtergrond.
+    fn verwerk(&self, gebeurtenissen: Vec<Gebeurtenis>) {
         if gebeurtenissen.is_empty() {
             return;
         }
@@ -515,26 +545,42 @@ impl Opslagplaats {
                 self.state.wait_until(stuur_meldingen(self.opslag.clone(), sleutels, meldingen));
             }
         }
-        if gebeurtenissen.iter().any(|g| matches!(g, Gebeurtenis::Stand { .. })) {
-            self.plan_alarm().await;
-        }
     }
 
-    /// Zet het alarm op de eerstvolgende deadline, of haalt het weg als er geen is.
+    /// Na het wakker worden kan er nog een alarm staan. Lees het één keer, vóór we het doel bepalen.
     async fn plan_alarm(&self) {
         let storage = self.state.storage();
+        if !self.alarm_bekend.get() {
+            match storage.get_alarm().await {
+                Ok(ms) if !self.alarm_bekend.get() => {
+                    self.gepland_alarm.set(ms);
+                    self.alarm_bekend.set(true);
+                }
+                Ok(_) => {}
+                Err(e) => console_error!("alarm lezen mislukt: {e:?}"),
+            }
+        }
         let wachtend: Vec<Wacht> = self.wachtend().into_iter().map(|(_, w)| w).collect();
-        let gelukt = match self.met_opslag(|o| o.volgende_deadline()).and_then(|r| r).map(|d| live::alarm_tijd(d, &wachtend)) {
-            Ok(Some(ms)) => storage.set_alarm(ScheduledTime::new(js_sys::Date::new(&JsValue::from_f64(ms as f64)))).await,
-            Ok(None) => storage.delete_alarm().await,
+        let doel = match self.met_opslag(|o| o.volgende_deadline()).and_then(|r| r) {
+            Ok(d) => live::alarm_tijd(d, &wachtend),
             Err(f) => {
+                self.alarm_bekend.set(false);
                 console_error!("deadline lezen mislukt: {f:?}");
                 return;
             }
         };
-        match gelukt {
-            Ok(()) => self.alarm_gezet.set(true),
-            Err(e) => console_error!("alarm zetten mislukt: {e:?}"),
+        if self.alarm_bekend.get() && self.gepland_alarm.get() == doel {
+            return;
+        }
+        self.gepland_alarm.set(doel);
+        self.alarm_bekend.set(true);
+        let gelukt = match doel {
+            Some(ms) => storage.set_alarm(ScheduledTime::new(js_sys::Date::new(&JsValue::from_f64(ms as f64)))).await,
+            None => storage.delete_alarm().await,
+        };
+        if let Err(e) = gelukt {
+            self.alarm_bekend.set(false);
+            console_error!("alarm zetten mislukt: {e:?}");
         }
     }
 }

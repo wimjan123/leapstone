@@ -179,7 +179,23 @@ fn uitdaging_nummer(tekst: &str) -> Result<i64, Fout> {
     tekst.parse().map_err(|_| Fout::Onbekend("Unknown challenge"))
 }
 
+/// Deze antwoorden zijn voor iedereen gelijk. Lees de VAPID-sleutel alleen op die ene route.
+pub fn openbaar(pad: &str, sleutel: impl FnOnce() -> Option<String>) -> Option<(u16, Value)> {
+    match pad.trim_matches('/') {
+        "gezond" => Some((200, json!({ "ok": true }))),
+        "vaste-zinnen" => Some((200, json!(halma_opslag::VASTE_ZINNEN))),
+        "push/sleutel" => Some(match sleutel() {
+            Some(s) => (200, json!({ "sleutel": s })),
+            None => (404, json!({ "fout": "Notifications are off" })),
+        }),
+        _ => None,
+    }
+}
+
 fn route<D: Db>(o: &mut Opslag<D>, v: &Verzoek, vapid: Option<&Vapid>, apns: bool) -> Result<Antwoord, Fout> {
+    if v.methode == "GET" && let Some((status, inhoud)) = openbaar(v.pad, || vapid.map(Vapid::publiek_b64)) {
+        return Antwoord::json(status, inhoud);
+    }
     let delen: Vec<&str> = v.pad.trim_matches('/').split('/').collect();
     match (v.methode, delen.as_slice()) {
         ("POST", ["spelers"]) => {
@@ -346,8 +362,6 @@ fn route<D: Db>(o: &mut Opslag<D>, v: &Verzoek, vapid: Option<&Vapid>, apns: boo
             gebeurtenissen: Vec::new(),
             sluit_speler: None,
         }),
-        // De Vaste zinnen van een Snel potje: één lijst, in `halma-opslag`. Zonder sleutel; er staat niets persoonlijks in.
-        ("GET", ["vaste-zinnen"]) => Antwoord::json(200, halma_opslag::VASTE_ZINNEN),
         ("GET", ["potjes", potje, "berichten"]) => {
             let id = speler(o, v)?;
             Antwoord::json(200, o.berichten(id, potje_id(potje)?)?)
@@ -394,10 +408,6 @@ fn route<D: Db>(o: &mut Opslag<D>, v: &Verzoek, vapid: Option<&Vapid>, apns: boo
             let beurt_door = (!was_vol && info.vol).then_some(id);
             Ok(Antwoord::json(200, info)?.met(Gebeurtenis::Stand { stand, beurt_door }))
         }
-        ("GET", ["push", "sleutel"]) => {
-            let vapid = vapid.ok_or(Fout::Onbekend("Notifications are off"))?;
-            Antwoord::json(200, json!({ "sleutel": vapid.publiek_b64() }))
-        }
         ("POST", ["push", "abonnement"]) => {
             vapid.ok_or(Fout::Onbekend("Notifications are off"))?;
             let a: Abonnement = lees(v)?;
@@ -439,7 +449,6 @@ fn route<D: Db>(o: &mut Opslag<D>, v: &Verzoek, vapid: Option<&Vapid>, apns: boo
             o.bewaar_puzzeldag(id, &b.datum)?;
             Ok(Antwoord::leeg(204))
         }
-        ("GET", ["gezond"]) => Antwoord::json(200, json!({ "ok": true })),
         _ => Err(Fout::Onbekend("Unknown address")),
     }
 }
@@ -595,6 +604,7 @@ mod tests {
         assert_eq!(s, 409, "Bob is niet aan de beurt");
         let (s, stand) = t.vraag("POST", &format!("/potjes/{id}/zetten"), Some(&ann), Some(zet));
         assert_eq!(s, 200);
+        assert_eq!(stand["prestatie_mogelijk"], false);
         assert_eq!(stand["versie"], 1);
         assert_eq!(stand["aan_de_beurt"], 2);
         assert_eq!((&stand["laatste_zet"]["van"], &stand["laatste_zet"]["naar"]), (&json!(van), &json!(naar)));
