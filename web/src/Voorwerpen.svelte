@@ -287,14 +287,25 @@
     });
   });
 
-  // Voorwerpen die op een andere plek liggen dan in de lijst (de jade aanwijzer). Na een nieuwe lijst opnieuw.
+  // Voorwerpen die op een andere plek liggen dan in de lijst (de jade aanwijzer). Na een nieuwe lijst, op een ander bord of weer
+  // bovenop opnieuw. Verder alleen als de plek verandert: elke aanroep laat Bevy een beeld tekenen, ook als er niets verschuift, en
+  // `plekken` komt elke seconde van de Denktijd opnieuw binnen.
+  let gestuurd = new Map<number, { x: number; z: number }>();
+  let gestuurdVoor: { versie: number; bord: Bord3d | null } = { versie: -1, bord: null };
   $effect(() => {
-    void lijstVersie;
+    const versie = lijstVersie;
+    const b = bord;
     const p = plekken;
-    if (!bovenop()) return;
+    if (!bovenop() || versie !== gestuurdVoor.versie || b !== gestuurdVoor.bord) gestuurd.clear();
+    gestuurdVoor = { versie, bord: b };
+    if (!b || !bovenop()) return;
     for (const [id, plek] of Object.entries(p)) {
       const i = nummer(id);
-      if (i >= 0) stuur((b) => b.zet_voorwerp_plek(i, rtl ? -plek.x : plek.x, plek.z));
+      const x = rtl ? -plek.x : plek.x;
+      const al = gestuurd.get(i);
+      if (i < 0 || (al?.x === x && al.z === plek.z)) continue;
+      gestuurd.set(i, { x, z: plek.z });
+      stuur((b) => b.zet_voorwerp_plek(i, x, plek.z));
     }
   });
 

@@ -105,7 +105,8 @@
     }
   }
 
-  // Om middernacht (eigen tijd) begint de puzzel van de nieuwe dag.
+  // Om middernacht (eigen tijd) begint de puzzel van de nieuwe dag. Een telefoon die sliep, laat de timer te laat afgaan: kijk
+  // daarom ook zodra de app weer in beeld komt, en reken de timer dan opnieuw uit.
   onMount(() => {
     let timer: ReturnType<typeof setTimeout>;
     const plan = () => {
@@ -115,7 +116,17 @@
       }, totMiddernacht(nu()) + 50);
     };
     plan();
-    return () => clearTimeout(timer);
+    const opZicht = () => {
+      if (document.visibilityState !== "visible") return;
+      clearTimeout(timer);
+      nieuweDag();
+      plan();
+    };
+    document.addEventListener("visibilitychange", opZicht);
+    return () => {
+      clearTimeout(timer);
+      document.removeEventListener("visibilitychange", opZicht);
+    };
   });
 
   function nieuweDag() {

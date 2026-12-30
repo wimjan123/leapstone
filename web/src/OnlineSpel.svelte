@@ -22,7 +22,7 @@
   import { beurtTekst, potjeTafel, tijdOpJade } from "./potjetafel";
   import { haalRanglijst, type Bericht, type Stand } from "./online";
   import { beweging as bewegingVan, bewegingDuur, type Beweging } from "./spelers";
-  import { lokaleDeadline } from "./denktijd";
+  import { denktijdKlok, lokaleDeadline } from "./denktijd";
   import { meldNieuwePrestaties, neemBasis } from "./prestaties";
   import { t } from "./taal.svelte";
 
@@ -159,11 +159,9 @@
   // met My games, Resign en Done. De Denktijd loopt in hele seconden: het plaatje van de aanwijzer wisselt dan maar eens per seconde.
   let nu = $state(Date.now());
   const telt = $derived(deadline !== null && stand.denktijd_s != null && !stand.afgelopen);
-  $effect(() => {
-    if (!telt) return;
-    nu = Date.now();
-    const klokje = setInterval(() => (nu = Date.now()), 1000);
-    return () => clearInterval(klokje);
+  // Vóór de tafel (`pre`): bij een nieuwe beurt rekent die meteen met de tijd van nu, en gaat er maar één plaatje naar Bevy.
+  $effect.pre(() => {
+    if (telt && deadline !== null) return denktijdKlok(deadline, (t) => (nu = t));
   });
   const breed = $derived(isBreed());
   /** Breed scherm: waar de plaat van de Chat naast het bord ligt (de Chat ligt er altijd open op). */

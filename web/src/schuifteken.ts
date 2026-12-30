@@ -36,30 +36,48 @@ function schuifbaar(el: HTMLElement): boolean {
 export function schuifteken(vlak: HTMLElement) {
   // Zonder waarnemers (een test-omgeving zonder layout) is er niets te meten.
   if (typeof ResizeObserver === "undefined" || typeof MutationObserver === "undefined") return {};
-  const tekens: HTMLElement[] = [];
+  // De tekens die nu in beeld zijn, per lijst. Ze blijven staan tijdens het schuiven; alleen wat verandert, gaat naar de pagina.
+  type Kant = "boven" | "onder";
+  const tekens = new Map<HTMLElement, Partial<Record<Kant, HTMLElement>>>();
   // Lijsten die onderaan een strook vrij houden voor de tekens (taak 278), met hun eigen marge van vóór dat.
   const strook = new Map<HTMLElement, string>();
   const geef = (el: HTMLElement) => { const oud = strook.get(el); if (oud !== undefined) { el.style.marginBottom = oud; strook.delete(el); } };
   let bezig = false;
 
-  function teken(boven: boolean, x: number, y: number, lijst: HTMLElement): HTMLElement {
+  function maakTeken(kant: Kant, lijst: HTMLElement): HTMLElement {
     const s = document.createElement("span");
-    s.className = `schuifteken ${boven ? "boven" : "onder"}`;
+    s.className = `schuifteken ${kant}`;
     s.setAttribute("aria-hidden", "true");
-    s.dataset.schuifteken = boven ? "boven" : "onder";
-    s.style.left = `${x}px`;
-    s.style.top = `${y}px`;
+    s.dataset.schuifteken = kant;
     s.addEventListener("click", () => {
       const reduceer = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
-      lijst.scrollTo({ top: schuifNaar(lijst.scrollTop, lijst.clientHeight, lijst.scrollHeight, !boven), behavior: reduceer ? "auto" : "smooth" });
+      lijst.scrollTo({ top: schuifNaar(lijst.scrollTop, lijst.clientHeight, lijst.scrollHeight, kant === "onder"), behavior: reduceer ? "auto" : "smooth" });
     });
     vlak.appendChild(s);
     return s;
   }
 
+  /** Het teken van deze lijst aan deze kant: op (`x`, `y`), of weg (`null`). */
+  function zetTeken(lijst: HTMLElement, kant: Kant, plek: { x: number; y: number } | null) {
+    const van = tekens.get(lijst) ?? {};
+    tekens.set(lijst, van);
+    if (!plek) {
+      van[kant]?.remove();
+      delete van[kant];
+      return;
+    }
+    const s = (van[kant] ??= maakTeken(kant, lijst));
+    const [left, top] = [`${plek.x}px`, `${plek.y}px`];
+    if (s.style.left !== left) s.style.left = left;
+    if (s.style.top !== top) s.style.top = top;
+  }
+  function haalWeg(lijst: HTMLElement) {
+    for (const s of Object.values(tekens.get(lijst) ?? {})) s.remove();
+    tekens.delete(lijst);
+  }
+
   function bijwerken() {
     bezig = false;
-    for (const s of tekens.splice(0)) s.remove();
     const v = vlak.getBoundingClientRect();
     // Een lijst in een lijst (`.blad` met een `.schuif` erin) schuift in de binnenste: alleen die krijgt een teken, anders liggen er twee op elkaar.
     const schuivers = [...vlak.querySelectorAll<HTMLElement>(SCHUIVERS)].filter(schuifbaar);
@@ -71,6 +89,7 @@ export function schuifteken(vlak: HTMLElement) {
     // Alleen de binnenste lijst krijgt tekens (anders liggen er twee op elkaar) en een strook.
     const binnen = lijsten.filter((el) => !lijsten.some((ander) => ander !== el && el.contains(ander)));
     for (const el of [...strook.keys()]) if (!binnen.includes(el)) geef(el);
+    for (const el of [...tekens.keys()]) if (!binnen.includes(el)) haalWeg(el);
     // De strook is een marge onder de lijst: de lijst wordt korter, dus blijft schuifbaar en de tekens liggen buiten de tekst.
     for (const el of binnen) if (!strook.has(el)) { strook.set(el, el.style.marginBottom); el.style.marginBottom = `${STROOK}px`; }
     for (const el of binnen) {
@@ -81,8 +100,8 @@ export function schuifteken(vlak: HTMLElement) {
       const midden = r.left - v.left + r.width / 2;
       // Beide tekens naast elkaar in de strook: omhoog links, omlaag rechts.
       const naast = meer.boven && meer.onder;
-      if (meer.onder) tekens.push(teken(false, naast ? midden + 20 : midden, y, el));
-      if (meer.boven) tekens.push(teken(true, naast ? midden - 20 : midden, y, el));
+      zetTeken(el, "onder", meer.onder ? { x: naast ? midden + 20 : midden, y } : null);
+      zetTeken(el, "boven", meer.boven ? { x: naast ? midden - 20 : midden, y } : null);
     }
   }
   const plan = () => {
@@ -107,7 +126,7 @@ export function schuifteken(vlak: HTMLElement) {
       vlak.removeEventListener("scroll", plan, true);
       grootte.disconnect();
       wijzig.disconnect();
-      for (const s of tekens) s.remove();
+      for (const el of [...tekens.keys()]) haalWeg(el);
       for (const el of [...strook.keys()]) geef(el);
     },
   };
