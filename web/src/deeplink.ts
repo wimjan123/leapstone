@@ -11,7 +11,10 @@ export function uitnodigingPadUitLink(link: string): string | null {
   }
 }
 
-/** Zet de adresbalk van de webview op de Uitnodiging, zodat de app hem zoals in de web-app opent. */
+/**
+ * Zet de adresbalk van de webview op de Uitnodiging, zodat de app hem zoals in de web-app opent. Klaar zodra bekend is met welke
+ * link de app startte: het aanmelden voor latere links loopt door op de achtergrond, zodat het eerste scherm er niet op wacht.
+ */
 export async function leesStartLink(): Promise<void> {
   const { getCurrent, onOpenUrl } = await import("@tauri-apps/plugin-deep-link");
   const ga = (links: string[] | null | undefined) => {
@@ -20,9 +23,10 @@ export async function leesStartLink(): Promise<void> {
     history.replaceState(null, "", pad);
     return true;
   };
-  ga(await getCurrent().catch(() => null));
+  // Eerst aanmelden, dan pas de startlink vragen: een link die er net tussen komt, gaat zo niet verloren.
   // De app draait al en krijgt een link: opnieuw laden zodat hij het scherm van de Uitnodiging opent.
-  await onOpenUrl((links) => {
+  void onOpenUrl((links) => {
     if (ga(links)) location.reload();
-  });
+  }).catch(() => {});
+  ga(await getCurrent().catch(() => null));
 }

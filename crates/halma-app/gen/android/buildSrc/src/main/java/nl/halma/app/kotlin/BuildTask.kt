@@ -68,6 +68,11 @@ abstract class BuildTask : DefaultTask() {
             }
             if (release) {
                 args("--release")
+                // Kleinere en snellere native code, alleen voor de Android-app. Niet in [profile.release] van Cargo.toml: dat profiel
+                // bouwt ook halma-core en de Worker als WebAssembly, en de iOS-app (docs/android.md, "Release-profiel").
+                environment("CARGO_PROFILE_RELEASE_LTO", "fat")
+                environment("CARGO_PROFILE_RELEASE_CODEGEN_UNITS", "1")
+                environment("CARGO_PROFILE_RELEASE_STRIP", "symbols")
             }
             args(listOf("--target", target))
         }.assertNormalExitValue()
