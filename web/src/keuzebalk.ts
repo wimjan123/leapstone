@@ -2,7 +2,7 @@
  * De keuzebalk van de keuzeschermen (William, 2026-11-12): een balk van zwart lak met een kopje en de keuzes als toetsen van porselein
  * erop. Gebruikt door Spelers (Players) en Computer (Board, Opponents, Level) in `keuzetafel.ts`. Zie docs/bord3d.md.
  */
-import { BALK_KOP } from "./knopplaten/plaat";
+import { BALK_KOP } from "./knopplaten/knoppen";
 import type { Voorwerp } from "./voorwerpen";
 
 /** Eén keuze op een keuzebalk: de tekst op de toets en of hij gekozen is. */

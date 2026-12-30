@@ -1,4 +1,7 @@
 import type { Bord3d } from "./bord3d";
+import { laadOmgeving } from "./omgevingGeperst";
+
+declare const __HALMA_APP__: boolean;
 
 /** De plaatjes van het lakbord (`web/scripts/bak-bord3d`), op naam: `ster_kleur`, `omgeving_glans` ... */
 const PLAATJES: Record<string, string> = Object.fromEntries(
@@ -45,12 +48,13 @@ export function maakPlaatjesLader(gestart: Promise<Pick<Bord3d, "zet_plaatje">>)
     try {
       const url = PLAATJES[naam];
       if (!url) throw new Error(`no image ${naam}`);
-      const antwoord = await fetch(url);
-      if (!antwoord.ok) throw new Error(`${antwoord.status}`);
       if (naam in OMGEVING_MAAT) {
         const maat = OMGEVING_MAAT[naam];
-        return { breedte: maat, hoogte: maat, data: new Uint8Array(await antwoord.arrayBuffer()) };
+        const xz = import.meta.env.PROD && !__HALMA_APP__ ? `${url}.xz` : undefined;
+        return { breedte: maat, hoogte: maat, data: await laadOmgeving(url, xz) };
       }
+      const antwoord = await fetch(url);
+      if (!antwoord.ok) throw new Error(`${antwoord.status}`);
       // Haal de bestanden tegelijk op, maar houd hooguit één uitgepakte bitmap naast het doek.
       const blob = await antwoord.blob();
       const beurt = vrij.then(() => uitpakken(blob));

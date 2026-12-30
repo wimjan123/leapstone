@@ -4,7 +4,7 @@
  * Alles is zelf getekend (porselein, lak, goud); van buiten komen alleen de lettertypen (Noto Sans, SIL Open Font License).
  */
 import { maakDoek, type Ctx } from "./doek";
-import type { BordTekening, Pictogram, Soort } from "./knoppen";
+import { BALK_KOP, PLAATMATEN, type BordTekening, type Pictogram, type Soort } from "./knoppen";
 import { groepVoorTaal } from "./letterdata";
 import { laadLetters, letterFont } from "./letters";
 import { draak, ICOON, wolkje } from "./motief";
@@ -14,26 +14,6 @@ import { TALEN } from "../talen/register";
 
 /** Beeldpunten per eenheid. Een eenheid is een "vak" van de 3D-tafel; de maten hieronder zijn in eenheden. */
 export const STANDAARD_SCHAAL = 100;
-
-/** Maat van een plaat in eenheden (breedte, hoogte), zoals het prototype (src/platen.js). */
-export const PLAATMATEN: Record<Soort, { b: number; d: number }> = {
-  porselein: { b: 4.0, d: 2.75 },
-  rood: { b: 6.15, d: 2.7 },
-  zwart: { b: 6.15, d: 2.7 },
-  naamplaat: { b: 4.5, d: 1.9 },
-  lade: { b: 8.3, d: 2.1 },
-  titel: { b: 8.4, d: 3.0 },
-  // Een plaatje met pictogram en naam (taak 206); was een ronde schijf van 2,2 zonder tekst.
-  messing: { b: 3.6, d: 2.4 },
-  jade: { b: 3.7, d: 1.16 },
-  // Een keuzebalk en zijn toetsen (keuzeschermen): `KnopSpec.maat` geeft de echte maat, dit is alleen de standaard.
-  balk: { b: 14, d: 2.4 },
-  toets: { b: 2.7, d: 1.9 },
-  toetsGekozen: { b: 2.7, d: 1.9 },
-};
-
-/** De keuzebalk: zo breed is de kolom met het kopje aan de beginkant (eenheden); de toetsen liggen erna. */
-export const BALK_KOP = 3.7;
 
 export type PlaatInvoer = {
   soort: Soort;

@@ -1,6 +1,6 @@
 import { beforeAll, describe, expect, it } from "vitest";
-import { LETTER_SLEUTELS, PLAATMATEN, bakPlaatKlaar, laadLetters, laadTabel, ontbrekendeTekens } from "./knopplaten";
-import { zetNodeOmgeving } from "./knopplaten/testhulp";
+import { LETTER_SLEUTELS, PLAATMATEN, bakPlaatKlaar, laadLetters, laadTabel } from "./knopplaten";
+import { ontbrekendeTekens, zetNodeOmgeving } from "./knopplaten/testhulp";
 import { TALEN } from "./talen/register";
 import { beurtTekst, tijdOpJade } from "./potjetafel";
 import { jadePlek, potjeVoorwerpen, voorwerpLijst, VELDEN, type PotjeOpties, type Voorwerp } from "./voorwerpen";

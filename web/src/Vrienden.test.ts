@@ -11,8 +11,9 @@ import { toonVriendcode } from "./online";
 // Het 3D-bord als nep: jsdom kent geen WebGL, en er is alleen nog de tafel (feature 251).
 vi.mock("./bord3d", async () => (await import("./nep-bord3d")).nepModule());
 
-beforeAll(() => {
+beforeAll(async () => {
   initSync({ module: readFileSync("src/wasm/halma_core_bg.wasm") });
+  await import("./Online.svelte");
 });
 
 // Friends kijkt elke 3 seconden naar een antwoord; in de tests elke 40 milliseconden.

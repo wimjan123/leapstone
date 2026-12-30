@@ -458,6 +458,7 @@
     border-radius: 10px;
     background: none;
     color: transparent;
+    font-family: sans-serif;
     font-size: 1px;
     overflow: hidden;
     pointer-events: auto;

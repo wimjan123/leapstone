@@ -22,10 +22,20 @@ registerRoute(
 // Het 3D-bord (groot, ongeveer 3 MB gecomprimeerd) zit niet in de precache: dan zou de eerste
 // installatie hem twee keer downloaden. Hij komt in een eigen cache zodra de app hem laadt; de naam
 // verandert bij elke nieuwe versie, dus wat in de cache zit, klopt altijd. Daarna werkt hij ook offline.
-// Zijn plaatjes (`src/bord3d/halma_bord3d-*`, taak 177) en het geperste bestand `halma_bord3d_bg-*.wasm.xz` (src/wasmGeperst.ts) gaan in dezelfde cache.
+// Zijn plaatjes (`src/bord3d/halma_bord3d-*`, taak 177) gaan in dezelfde cache; `.xz`-bestanden slaan we over,
+// want `wasmGeperst.ts` bewaart het uitgepakte `.wasm` zelf in `bord3d` (zonder dubbele opslag).
 registerRoute(
-  ({ url }) => url.origin === self.location.origin && url.pathname.includes("/assets/halma_bord3d"),
+  ({ url }) => url.origin === self.location.origin && url.pathname.includes("/assets/halma_bord3d") && !url.pathname.endsWith(".xz"),
   new CacheFirst({ cacheName: "bord3d", plugins: [new ExpirationPlugin({ maxEntries: 40 })] }),
+);
+// Losse bestanden met hash (`/assets/*`: taalpakketten, knoplettertypen, lettertypen, schermen):
+// elke Speler bewaart alleen de eigen taal en gebruikte onderdelen bij het eerste gebruik.
+registerRoute(
+  ({ url }) =>
+    url.origin === self.location.origin &&
+    url.pathname.startsWith("/assets/") &&
+    !url.pathname.includes("/assets/halma_bord3d"),
+  new CacheFirst({ cacheName: "assets", plugins: [new ExpirationPlugin({ maxEntries: 80 })] }),
 );
 
 type Inhoud = { titel?: string; tekst?: string; url?: string };
