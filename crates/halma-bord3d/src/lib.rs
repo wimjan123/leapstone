@@ -17,6 +17,8 @@ pub mod kies;
 pub mod lak;
 pub mod overgang;
 pub mod pion;
+#[cfg(any(test, all(feature = "app", target_arch = "wasm32")))]
+mod plaatjes;
 pub mod steen;
 pub mod textuur;
 pub mod vakken;

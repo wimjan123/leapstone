@@ -740,8 +740,6 @@ export function bakPlaatKlaar(invoer: PlaatInvoer): Plaat {
     for (const teken of p.later ?? []) teken();
   }
   c.setTransform(1, 0, 0, 1, 0, 0);
-  const data = doek.beeldpunten();
-  const beeldpunten = new Uint8ClampedArray(data.length);
-  beeldpunten.set(data);
+  const beeldpunten = doek.beeldpunten();
   return { soort: invoer.soort, taal: invoer.taal, rtl, breedte, hoogte, schaal, beeldpunten, teksten: p.teksten };
 }
