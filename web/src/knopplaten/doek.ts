@@ -6,19 +6,24 @@ export type Ctx = CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D;
 export type Doek = { ctx: Ctx; beeldpunten: () => Uint8ClampedArray };
 export type DoekMaker = (breedte: number, hoogte: number) => Doek;
 
+// Het bakken van één plaat is synchroon. getImageData geeft steeds een zelfstandige buffer.
+let tekenvlak: HTMLCanvasElement | OffscreenCanvas | undefined;
 const browserDoek: DoekMaker = (breedte, hoogte) => {
-  if (typeof OffscreenCanvas !== "undefined") {
-    const c = new OffscreenCanvas(breedte, hoogte);
-    const ctx = c.getContext("2d", { willReadFrequently: true });
-    if (!ctx) throw new Error("Canvas 2D is niet beschikbaar");
-    return { ctx, beeldpunten: () => ctx.getImageData(0, 0, breedte, hoogte).data };
-  }
-  const c = document.createElement("canvas");
+  const c = tekenvlak ??= typeof OffscreenCanvas === "undefined" ? document.createElement("canvas") : new OffscreenCanvas(0, 0);
   c.width = breedte;
   c.height = hoogte;
-  const ctx = c.getContext("2d", { willReadFrequently: true });
+  const ctx = c.getContext("2d", { willReadFrequently: true }) as Ctx | null;
   if (!ctx) throw new Error("Canvas 2D is niet beschikbaar");
-  return { ctx, beeldpunten: () => ctx.getImageData(0, 0, breedte, hoogte).data };
+  return {
+    ctx,
+    beeldpunten() {
+      try {
+        return ctx.getImageData(0, 0, breedte, hoogte).data;
+      } finally {
+        c.width = c.height = 0;
+      }
+    },
+  };
 };
 
 let maker: DoekMaker = browserDoek;

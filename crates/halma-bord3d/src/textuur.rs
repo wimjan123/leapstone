@@ -261,39 +261,72 @@ pub fn mipmaps(data: Vec<u8>, maat: u32) -> (Vec<u8>, u32) {
     mipmaps_rechthoek(data, maat, maat)
 }
 
-/// Als `mipmaps`, voor een plaatje van `breedte` bij `hoogte` (machten van twee).
-pub fn mipmaps_rechthoek(mut data: Vec<u8>, breedte: u32, hoogte: u32) -> (Vec<u8>, u32) {
-    let mut niveaus = 1;
-    let mut begin = 0;
+/// Als `mipmaps`, ook voor rechthoeken. Bij een oneven maat vervalt de laatste rij of kolom.
+pub fn mipmaps_rechthoek(data: Vec<u8>, breedte: u32, hoogte: u32) -> (Vec<u8>, u32) {
     let (mut w, mut h) = (breedte as usize, hoogte as usize);
-    while w > 1 || h > 1 {
+    let niveaus = w.max(h).ilog2() + 1;
+    let bytes = (0..niveaus)
+        .map(|i| (w >> i).max(1) * (h >> i).max(1) * 4)
+        .sum();
+    let mut uit = Vec::with_capacity(bytes);
+    uit.extend(data);
+    let mut begin = 0;
+    for _ in 1..niveaus {
         let (w2, h2) = ((w / 2).max(1), (h / 2).max(1));
-        let mut klein = vec![0u8; w2 * h2 * 4];
+        let volgend = uit.len();
         for y in 0..h2 {
+            let boven = begin + 2 * y * w * 4;
+            let onder = boven + if h > 1 { w * 4 } else { 0 };
             for x in 0..w2 {
+                let links = 2 * x * 4;
+                let rechts = links + if w > 1 { 4 } else { 0 };
                 for k in 0..4 {
-                    let p = |xx: usize, yy: usize| {
-                        data[begin + (yy.min(h - 1) * w + xx.min(w - 1)) * 4 + k] as u32
-                    };
-                    let som = p(2 * x, 2 * y)
-                        + p(2 * x + 1, 2 * y)
-                        + p(2 * x, 2 * y + 1)
-                        + p(2 * x + 1, 2 * y + 1);
-                    klein[(y * w2 + x) * 4 + k] = ((som + 2) / 4) as u8;
+                    let som = uit[boven + links + k] as u32
+                        + uit[boven + rechts + k] as u32
+                        + uit[onder + links + k] as u32
+                        + uit[onder + rechts + k] as u32;
+                    uit.push(((som + 2) / 4) as u8);
                 }
             }
         }
-        begin = data.len();
-        data.extend(klein);
+        begin = volgend;
         (w, h) = (w2, h2);
-        niveaus += 1;
     }
-    (data, niveaus)
+    (uit, niveaus)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mipmaps_zijn_byte_voor_byte_gelijk_aan_losse_niveaus() {
+        for (b, h) in [(1, 1), (8, 8), (16, 4), (2, 8), (1, 9), (7, 1), (7, 5), (3, 11)] {
+            let mut laag: Vec<u8> = (0..b * h * 4).map(|i| (i * i + 37 * i) as u8).collect();
+            let (uit, aantal) = mipmaps_rechthoek(laag.clone(), b, h);
+            let mut verwacht = laag.clone();
+            let (mut w, mut h) = (b as usize, h as usize);
+            let mut niveaus = 1;
+            while w > 1 || h > 1 {
+                let (w2, h2) = ((w / 2).max(1), (h / 2).max(1));
+                let mut klein = vec![0; w2 * h2 * 4];
+                for (i, kanaal) in klein.iter_mut().enumerate() {
+                    let (x, y) = (i / 4 % w2 * 2, i / 4 / w2 * 2);
+                    let p = |x: usize, y: usize| {
+                        laag[(y.min(h - 1) * w + x.min(w - 1)) * 4 + i % 4] as u32
+                    };
+                    let som = p(x, y) + p(x + 1, y) + p(x, y + 1) + p(x + 1, y + 1);
+                    *kanaal = ((som + 2) / 4) as u8;
+                }
+                verwacht.extend_from_slice(&klein);
+                laag = klein;
+                (w, h) = (w2, h2);
+                niveaus += 1;
+            }
+            assert_eq!(aantal, niveaus);
+            assert_eq!(uit, verwacht);
+        }
+    }
 
     #[test]
     fn mipmaps_van_een_rechthoek() {
