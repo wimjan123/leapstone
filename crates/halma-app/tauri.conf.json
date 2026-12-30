@@ -12,7 +12,8 @@
   "app": {
     "windows": [
       {
-        "title": "Leapstone"
+        "title": "Leapstone",
+        "backgroundColor": "#0b0e18"
       }
     ],
     "security": {
