@@ -152,7 +152,7 @@ impl Zoekuitslag {
 
 /// Het Sterbord als bitsets, met de spiegelingen en de voortgang van elk vak.
 pub struct Oversteek {
-    raster: Raster,
+    raster: &'static Raster,
     /// Spiegeling over de lijn van begin naar doel: `(q, r) -> (q, -q - r)`.
     spiegel: [u8; VAKKEN],
     /// Puntspiegeling door het midden: `(q, r) -> (-q, -r)`. Ruilt begin en doel.
@@ -175,7 +175,7 @@ impl Default for Oversteek {
 
 impl Oversteek {
     pub fn nieuw() -> Oversteek {
-        let raster = Raster::nieuw();
+        let raster = Raster::gedeeld();
         let board = Board::star();
         assert_eq!(board.len(), VAKKEN);
         let vak = |q: i32, r: i32| {

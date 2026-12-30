@@ -1,15 +1,19 @@
 package nl.leapstone.app
 
+import android.graphics.Color
 import android.os.Bundle
 import android.view.View
 import android.webkit.WebView
+import androidx.activity.SystemBarStyle
 import androidx.activity.enableEdgeToEdge
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 
 class MainActivity : TauriActivity() {
   override fun onCreate(savedInstanceState: Bundle?) {
-    enableEdgeToEdge()
+    // Lichte tekens in de statusbalk, ook als de telefoon op licht staat: de app is altijd donker. Zonder `dark` kiest
+    // enableEdgeToEdge zelf naar de stand van de telefoon en gaat dat boven `windowLightStatusBar` in themes.xml.
+    enableEdgeToEdge(statusBarStyle = SystemBarStyle.dark(Color.TRANSPARENT))
     super.onCreate(savedInstanceState)
   }
 

@@ -31,6 +31,8 @@ export type StandSpeler = PotjeSpeler & {
 export type LaatsteZet = { nummer: number; plek: number; soort: "zet" | "opgeven" | "overgeslagen"; van: number | null; naar: number | null };
 /** De stand van een online Potje, zoals de server hem stuurt (ook op de live verbinding). */
 export type Stand = {
+  /** Bij een oudere server ontbreekt dit veld. */
+  prestatie_mogelijk?: boolean;
   potje_id: number;
   uitnodiging: string;
   bord: "ster" | "vierkant";
@@ -177,6 +179,7 @@ export class ApiFout extends Error {
 }
 
 const OPSLAG = "halma.speler";
+const GEMELDE_TAAL = "leapstone.gemeldeTaal";
 
 export function leesSpeler(): OpgeslagenSpeler | null {
   try {
@@ -190,6 +193,7 @@ export function leesSpeler(): OpgeslagenSpeler | null {
 export function bewaarSpeler(s: NieuweSpeler): OpgeslagenSpeler {
   const { speler_id, spelersnaam, sleutel } = s;
   const bewaard = { speler_id, spelersnaam, sleutel };
+  if (leesSpeler()?.sleutel !== sleutel) localStorage.removeItem(GEMELDE_TAAL);
   localStorage.setItem(OPSLAG, JSON.stringify(bewaard));
   return bewaard;
 }
@@ -232,13 +236,24 @@ async function vraag<T>(pad: string, opties: { sleutel?: string; body?: unknown;
 /** Vertelt de server in welke taal de Speler speelt (voor Meldingen en foutmeldingen). */
 export const zetServerTaal = (sleutel: string, taal: string) => vraag<void>("/taal", { sleutel, body: { taal } });
 
+// Verstuur wijzigingen op volgorde, ook als iemand snel terugschakelt.
+let taalVerstuurd = Promise.resolve();
+
 /**
  * Geeft de huidige taal door aan de server, als er een Speler is. Mislukt dat (geen verbinding), dan blijft de
  * oude taal staan tot de volgende keer: een Melding in een andere taal is geen reden voor een foutmelding.
  */
-export function meldTaal(): void {
+export function meldTaal(): Promise<void> {
   const s = leesSpeler();
-  if (s) zetServerTaal(s.sleutel, huidigeTaal()).catch(() => {});
+  if (!s) return Promise.resolve();
+  const taal = huidigeTaal();
+  const melding = `${s.speler_id}:${taal}`;
+  taalVerstuurd = taalVerstuurd.then(async () => {
+    if (leesSpeler()?.sleutel !== s.sleutel || localStorage.getItem(GEMELDE_TAAL) === melding) return;
+    await zetServerTaal(s.sleutel, taal);
+    if (leesSpeler()?.sleutel === s.sleutel) localStorage.setItem(GEMELDE_TAAL, melding);
+  }).catch(() => {});
+  return taalVerstuurd;
 }
 
 export const maakSpeler = (spelersnaam: string) =>
@@ -589,6 +604,7 @@ export async function verwijderAccount(sleutel: string): Promise<void> {
 export function wisLokaleSpeler() {
   try {
     localStorage.removeItem(OPSLAG);
+    localStorage.removeItem(GEMELDE_TAAL);
     bewaarPotjeId(null);
     for (const k of Object.keys(localStorage)) if (k.startsWith("halma.chat.")) localStorage.removeItem(k);
   } catch {

@@ -19,13 +19,13 @@ if (isIos()) {
   zetTerugNaToetsenbord();
   schuifBovenToetsenbord();
 } else if (IS_APP) schuifBovenToetsenbord();
-await init();
-// De taal van de telefoon (of de keuze in Account) moet er zijn voor het eerste scherm.
-await laadBegintaal();
-if (IS_APP) {
-  const { leesStartLink } = await import("./deeplink");
-  await leesStartLink().catch(() => {});
-}
+// Alles wat er voor het eerste scherm moet zijn, tegelijk: de spelregels (wasm), de taal van de telefoon (of de keuze in Account) en in
+// de native app de Uitnodigingslink waarmee hij startte.
+await Promise.all([
+  init(),
+  laadBegintaal(),
+  IS_APP ? import("./deeplink").then((d) => d.leesStartLink()).catch(() => {}) : undefined,
+]);
 const plek = document.getElementById("app")!;
 let app = mount(App, { target: plek });
 if (import.meta.env.DEV && "__nep" in globalThis) {

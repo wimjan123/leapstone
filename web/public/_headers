@@ -14,6 +14,14 @@
 /assets/*
   Cache-Control: public, max-age=31536000, immutable
 
+# Bestanden met vaste namen mogen een week mee. Daarna kan de browser ze op de achtergrond verversen.
+/fonts/*
+  Cache-Control: public, max-age=604800, stale-while-revalidate=2592000
+/badges/*
+  Cache-Control: public, max-age=604800, stale-while-revalidate=2592000
+/rules/img/*
+  Cache-Control: public, max-age=604800, stale-while-revalidate=2592000
+
 # De Landingspagina heeft één klein inline script (doorsturen naar het spel voor wie de web-app op het beginscherm zette).
 # De hash hieronder hoort bij dat script. web/src/headers.test.ts controleert dat hij klopt.
 /
