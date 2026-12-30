@@ -1,5 +1,6 @@
 // Taak 158: geluid bij Zetten en Sprongen.
-import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { zetInBeeld } from "./test-zicht";
 import type { Beweging } from "./spelers";
 
 /** Een nepbrowser-audio die elke toon onthoudt: begin-Hz, hoe hard (piek) en hoe lang. */
@@ -8,14 +9,16 @@ let tonen: Toon[];
 let sessie: { type: string } | undefined;
 
 class NepContext {
+  static laatste: NepContext;
   state = "running";
   currentTime = 0;
   destination = {};
   constructor() {
     nepContexten++;
+    NepContext.laatste = this;
   }
-  resume = vi.fn(async () => {});
-  suspend = vi.fn(async () => {});
+  resume = vi.fn(async (): Promise<void> => void (this.state = "running"));
+  suspend = vi.fn(async (): Promise<void> => void (this.state = "suspended"));
   createGain() {
     const piek = { v: 0 };
     return {
@@ -172,4 +175,108 @@ test("trillen kan zich later aansluiten op dezelfde gebeurtenissen", async () =>
   stop();
   g.meld({ soort: "terug" });
   expect(gezien).toEqual(["stap", "winst"]);
+});
+
+describe("de audio gaat uit als het stil is", () => {
+  const stap = { soort: "stap" } as const;
+
+  test("drie seconden na het laatste geluid; het volgende geluid zet hem weer aan", async () => {
+    const g = await laad();
+    g.meld(stap);
+    const ctx = NepContext.laatste;
+    await vi.advanceTimersByTimeAsync(g.STIL_NA_MS);
+    expect(ctx.state).toBe("running");
+    await vi.advanceTimersByTimeAsync(200);
+    expect(ctx.state).toBe("suspended");
+    g.meld(stap);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(ctx.state).toBe("running");
+    expect(tonen).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(g.STIL_NA_MS + 200);
+    expect(ctx.state).toBe("suspended");
+    expect(ctx.suspend).toHaveBeenCalledTimes(2);
+  });
+
+  test("blijft aan tijdens een lange reeks Sprongen en telt pas vanaf de laatste", async () => {
+    const g = await laad();
+    g.meldBeweging(beweging(20));
+    const ctx = NepContext.laatste;
+    const { HUP_MS } = await import("./spelers");
+    await vi.advanceTimersByTimeAsync(19 * HUP_MS + g.STIL_NA_MS);
+    expect(tonen).toHaveLength(20);
+    expect(ctx.suspend).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(200);
+    expect(ctx.suspend).toHaveBeenCalledTimes(1);
+  });
+
+  test("een aanraking maakt de audio klaar en begint de drie seconden opnieuw", async () => {
+    const g = await laad();
+    document.dispatchEvent(new Event("pointerdown"));
+    const ctx = NepContext.laatste;
+    await vi.advanceTimersByTimeAsync(g.STIL_NA_MS - 100);
+    document.dispatchEvent(new Event("pointerdown"));
+    await vi.advanceTimersByTimeAsync(g.STIL_NA_MS - 100);
+    expect(ctx.state).toBe("running");
+    await vi.advanceTimersByTimeAsync(200);
+    expect(ctx.state).toBe("suspended");
+  });
+
+  test("alleen trillen zet de audio niet aan", async () => {
+    const g = await laad();
+    g.meld({ soort: "beurt" });
+    expect(nepContexten).toBe(0);
+  });
+
+  test("terug in beeld blijft de audio uit tot er iets te horen is", async () => {
+    const g = await laad();
+    g.meld(stap);
+    const ctx = NepContext.laatste;
+    ctx.currentTime = 1;
+    zetInBeeld(false);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(ctx.state).toBe("suspended");
+    zetInBeeld(true);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(ctx.resume).not.toHaveBeenCalled();
+    g.meld(stap);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(ctx.state).toBe("running");
+  });
+
+  test("iPhone: na een telefoontje (interrupted) klinkt het volgende geluid weer", async () => {
+    const g = await laad();
+    g.meld(stap);
+    const ctx = NepContext.laatste;
+    ctx.state = "interrupted";
+    g.meld(stap);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(ctx.resume).toHaveBeenCalledTimes(1);
+    expect(ctx.state).toBe("running");
+  });
+
+  test("aanzetten dat pas doorkomt als de app al weg is, gaat meteen weer uit", async () => {
+    const g = await laad();
+    g.meld(stap);
+    const ctx = NepContext.laatste;
+    ctx.state = "suspended";
+    let door = () => {};
+    ctx.resume.mockImplementationOnce(() => new Promise<void>((k) => (door = () => ((ctx.state = "running"), k()))));
+    g.meld(stap);
+    zetInBeeld(false);
+    door();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(ctx.state).toBe("suspended");
+  });
+
+  test("een geluid terwijl het uitzetten nog bezig is, zet de audio weer aan", async () => {
+    const g = await laad();
+    g.meld(stap);
+    const ctx = NepContext.laatste;
+    // Uitzetten duurt even: `state` blijft zolang op running staan.
+    ctx.suspend.mockImplementationOnce(() => new Promise<void>(() => {}));
+    await vi.advanceTimersByTimeAsync(g.STIL_NA_MS + 200);
+    expect(ctx.suspend).toHaveBeenCalledTimes(1);
+    g.meld(stap);
+    expect(ctx.resume).toHaveBeenCalledTimes(1);
+  });
 });

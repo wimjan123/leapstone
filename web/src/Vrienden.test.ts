@@ -1,9 +1,11 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
 import { readFileSync } from "node:fs";
-import { afterEach, beforeAll, beforeEach, expect, test, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, test, vi } from "vitest";
 import { initSync } from "./wasm/halma_core.js";
 import App from "./App.svelte";
+import Vrienden from "./Vrienden.svelte";
 import { NepServer } from "./nep-server";
+import { zetInBeeld } from "./test-zicht";
 import { toonVriendcode } from "./online";
 
 // Het 3D-bord als nep: jsdom kent geen WebGL, en er is alleen nog de tafel (feature 251).
@@ -506,4 +508,77 @@ test("een geblokkeerde vriend is niet uit te dagen in een groep: de server weige
   await fireEvent.click(await screen.findByRole("button", { name: "Send challenge" }));
   expect(await screen.findByText("Unknown player")).toBeTruthy();
   expect(server.uitdagingen).toHaveLength(0);
+});
+
+describe("het kijken naar Uitdagingen", () => {
+  const POLL = 40;
+  const lijsten = () => server.verzoeken.filter((v) => v === "GET /api/vrienden").length;
+  const props = (openPotje = vi.fn()) => ({ sleutel: "sleutel1", terug: vi.fn(), verlopen: vi.fn(), openPotje });
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => {
+    zetInBeeld(true);
+    vi.useRealTimers();
+  });
+
+  test("op de achtergrond vraagt Friends een minuut lang niets; terug in beeld meteen één keer", async () => {
+    render(Vrienden, props());
+    await vi.advanceTimersByTimeAsync(POLL * 3 + 5);
+    expect(lijsten()).toBeGreaterThan(1);
+    zetInBeeld(false);
+    await vi.advanceTimersByTimeAsync(0);
+    server.verzoeken.length = 0;
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(server.verzoeken).toEqual([]);
+    zetInBeeld(true);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(server.verzoeken).toEqual(["GET /api/vrienden"]);
+    // En daarna weer zoals altijd.
+    await vi.advanceTimersByTimeAsync(POLL + 5);
+    expect(lijsten()).toBe(2);
+  });
+
+  test("een trage server krijgt nooit twee verzoeken tegelijk, ook niet na weg en terug", async () => {
+    let onderweg = 0;
+    let meeste = 0;
+    vi.stubGlobal("fetch", async (u: string, i?: RequestInit) => {
+      meeste = Math.max(meeste, ++onderweg);
+      await new Promise((k) => setTimeout(k, POLL * 10));
+      onderweg--;
+      return server.fetch(u, i);
+    });
+    render(Vrienden, props());
+    await vi.advanceTimersByTimeAsync(POLL * 25);
+    for (let i = 0; i < 4; i++) {
+      zetInBeeld(false);
+      zetInBeeld(true);
+    }
+    await vi.advanceTimersByTimeAsync(POLL * 25);
+    expect(meeste).toBe(1);
+    expect(lijsten()).toBeGreaterThan(2);
+  });
+
+  test("een antwoord dat pas komt als de Speler al weg is, opent geen Potje", async () => {
+    const openPotje = vi.fn();
+    const { unmount } = render(Vrienden, props(openPotje));
+    await vi.advanceTimersByTimeAsync(0);
+    await fireEvent.click(screen.getByRole("button", { name: "Challenge Ben" }));
+    await fireEvent.click(await vi.waitFor(() => screen.getByRole("button", { name: "Send challenge" })));
+    await vi.waitFor(() => screen.getByTestId("uitdaging-wacht"));
+    // De volgende vraag naar het antwoord blijft hangen; intussen accepteert Ben en gaat Anna terug.
+    let antwoord = () => {};
+    const gevraagd = vi.fn();
+    vi.stubGlobal("fetch", (u: string, i?: RequestInit) => {
+      if (!u.endsWith("/uitdagingen/1")) return server.fetch(u, i);
+      gevraagd();
+      return new Promise((k) => (antwoord = () => k(server.fetch(u, i))));
+    });
+    await vi.waitFor(() => expect(gevraagd).toHaveBeenCalledOnce());
+    expect((await accepteerAlsBen()).status).toBe(200);
+    unmount();
+    server.verzoeken.length = 0;
+    antwoord();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(server.verzoeken).toEqual(["GET /api/uitdagingen/1"]);
+    expect(openPotje).not.toHaveBeenCalled();
+  });
 });

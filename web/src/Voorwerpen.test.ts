@@ -5,6 +5,10 @@ import { readFileSync } from "node:fs";
 import { afterEach, beforeAll, beforeEach, expect, test, vi } from "vitest";
 import { initSync } from "./wasm/halma_core.js";
 import Startmenu from "./Startmenu.svelte";
+import { tick } from "svelte";
+import type { Bord3d } from "./bord3d";
+import Voorwerpen from "./Voorwerpen.svelte";
+import { laatLaag, neemLaag } from "./tafellagen.svelte";
 import { nep } from "./nep-bord3d";
 import { zetTaal } from "./taal.svelte";
 import { KLEINSTE_KNOP, SOORT, STARTMENU, VELDEN, helft, knopPlek, startmenu, vakVan, voorwerpLijst } from "./voorwerpen";
@@ -200,4 +204,46 @@ test("het Startmenu per scherm: de lade midden zonder App Store-knop, en op een 
     else expect(v.x - v.b / 2, v.id).toBeGreaterThan(8.25);
   }
   expect(startmenu({ appKnop: false, breed: true }).find((v) => v.id === "lade")!.x).toBe(17);
+});
+
+/** Een ingebed scherm (zoals het Potje) met de jade aanwijzer op `x`; `tik` is wat de klok van de Denktijd elke seconde doet. */
+async function openPotjeTafel() {
+  const bord = nep as unknown as Bord3d;
+  const props = (x: number) => ({ voorwerpen: STARTMENU, knoppen: [], stand: [], naam: "t", bord, plekken: { kom: { x, z: 2 } } });
+  const scherm = render(Voorwerpen, props(1));
+  await waitFor(() => expect(nep.voorwerpLijsten).toHaveLength(1));
+  await waitFor(() => expect(nep.plekken.at(-1)).toEqual({ nummer: nummer("kom"), x: 1, z: 2 }));
+  return { ...scherm, zet: (x: number, extra = {}) => scherm.rerender({ ...props(x), ...extra }) };
+}
+
+test("tien tikken van de klok met dezelfde plekken sturen geen enkele plek; een andere Speler aan de beurt stuurt er één", async () => {
+  const { zet } = await openPotjeTafel();
+  nep.plekken.length = 0;
+  for (let i = 0; i < 10; i++) await zet(1);
+  expect(nep.plekken).toEqual([]);
+  await zet(3);
+  expect(nep.plekken).toEqual([{ nummer: nummer("kom"), x: 3, z: 2 }]);
+  await zet(3);
+  expect(nep.plekken).toHaveLength(1);
+});
+
+test("na een nieuwe lijst en weer bovenop gaat de plek opnieuw mee: Bevy legt de voorwerpen dan op hun gewone plek", async () => {
+  const { zet } = await openPotjeTafel();
+  nep.plekken.length = 0;
+  // Een nieuwe lijst (een andere indeling, zoals een tablet die draait).
+  await zet(1, { voorwerpen: STARTMENU.map((v) => ({ ...v, z: v.z + 1 })) });
+  await waitFor(() => expect(nep.voorwerpLijsten).toHaveLength(2));
+  await waitFor(() => expect(nep.plekken.at(-1)).toEqual({ nummer: nummer("kom"), x: 1, z: 2 }));
+
+  // Een ander scherm ligt er even bovenop.
+  await zet(1);
+  await waitFor(() => expect(nep.voorwerpLijsten).toHaveLength(3));
+  const laag = neemLaag(1);
+  await tick();
+  nep.plekken.length = 0;
+  await zet(4);
+  expect(nep.plekken).toEqual([]);
+  laatLaag(laag);
+  await waitFor(() => expect(nep.voorwerpLijsten).toHaveLength(4));
+  await waitFor(() => expect(nep.plekken.at(-1)).toEqual({ nummer: nummer("kom"), x: 4, z: 2 }));
 });

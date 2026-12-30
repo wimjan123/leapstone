@@ -4,7 +4,9 @@ import { afterEach, beforeAll, beforeEach, describe, expect, test, vi } from "vi
 import { initSync } from "./wasm/halma_core.js";
 import App from "./App.svelte";
 import { NepServer } from "./nep-server";
-import { denktijdTekst, lokaleDeadline, restDeel, restSeconden } from "./denktijd";
+import { nep } from "./nep-bord3d";
+import { zetInBeeld } from "./test-zicht";
+import { denktijdKlok, denktijdTekst, lokaleDeadline, restDeel, restSeconden } from "./denktijd";
 
 vi.mock("./bord3d", async () => (await import("./nep-bord3d")).nepModule());
 
@@ -36,6 +38,64 @@ describe("rekenen aan de denktijd", () => {
 
   test("kort voor een knop", () => {
     expect([15, 30, 60, 120].map(denktijdTekst)).toEqual(["15s", "30s", "1m", "2m"]);
+  });
+});
+
+describe("de klok van de Denktijd", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(1_000_000);
+  });
+  afterEach(() => {
+    zetInBeeld(true);
+    vi.useRealTimers();
+  });
+
+  /** De klok met `over` ms te gaan: op welk moment (ms na het begin) hij tikt en welke seconde er dan staat. */
+  function start(over: number) {
+    const tikken: [number, number][] = [];
+    const stop = denktijdKlok(1_000_000 + over, (nu) => tikken.push([Date.now() - 1_000_000, restSeconden(1_000_000 + over, nu)]));
+    return { tikken, stop };
+  }
+
+  test("tikt meteen en dan precies als er een seconde afgaat", () => {
+    const { tikken, stop } = start(27_400);
+    vi.advanceTimersByTime(2_500);
+    expect(tikken).toEqual([[0, 28], [400, 27], [1_400, 26], [2_400, 25]]);
+    stop();
+    vi.advanceTimersByTime(5_000);
+    expect(tikken).toHaveLength(4);
+  });
+
+  test("stopt op 0", () => {
+    const { tikken } = start(2_000);
+    vi.advanceTimersByTime(60_000);
+    expect(tikken).toEqual([[0, 2], [1_000, 1], [2_000, 0]]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  test("rust op de achtergrond en tikt meteen als de app weer in beeld komt", () => {
+    const { tikken, stop } = start(27_400);
+    zetInBeeld(false);
+    expect(vi.getTimerCount()).toBe(0);
+    vi.advanceTimersByTime(10_250);
+    expect(tikken).toHaveLength(1);
+    zetInBeeld(true);
+    vi.advanceTimersByTime(150);
+    expect(tikken).toEqual([[0, 28], [10_250, 18], [10_400, 17]]);
+    stop();
+    zetInBeeld(false);
+    zetInBeeld(true);
+    expect(tikken).toHaveLength(3);
+  });
+
+  test("een timer die een milliseconde te vroeg afgaat, tikt niet twee keer", () => {
+    const { tikken, stop } = start(27_400);
+    // De klok van het toestel loopt 1 ms achter op de timers.
+    vi.setSystemTime(1_000_000 - 1);
+    vi.advanceTimersByTime(1_400);
+    expect(tikken.map(([, s]) => s)).toEqual([28, 27, 26]);
+    stop();
   });
 });
 
@@ -121,6 +181,29 @@ describe("in de app", () => {
     server.stuur(p);
     await waitFor(() => expect(screen.getByTestId("aftellen").textContent).toContain("3"));
     expect(document.querySelector(".hud.dringend")).not.toBeNull();
+  });
+
+  test("de klok loopt: elke seconde één nieuw plaatje van de jade aanwijzer, en verder niets naar het 3D-bord", async () => {
+    alsAnna();
+    server.maakPotje([1, 2], 2, "ster", 30);
+    localStorage.setItem("halma.potje", "1");
+    render(App);
+    await waitFor(() => expect(document.querySelector('[data-voorwerp="opgeven"]')).not.toBeNull());
+    await waitFor(() => expect(nep.plekken.length).toBeGreaterThan(0));
+    vi.useFakeTimers({ now: Date.now(), toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"] });
+    try {
+      // De klok opnieuw laten beginnen op de neptijd.
+      zetInBeeld(false);
+      zetInBeeld(true);
+      await vi.advanceTimersByTimeAsync(500);
+      nep.plekken.length = nep.platen.length = 0;
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(nep.plekken).toEqual([]);
+      expect(nep.platen).toHaveLength(10);
+      expect(new Set(nep.platen.map((p) => p.nummers?.length))).toEqual(new Set([1]));
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   test("zonder denktijd telt de beurtbalk niet af", async () => {

@@ -4,7 +4,7 @@
   import Steentje from "./Steentje.svelte";
   import { spelerKleur } from "./spelers";
   import { t } from "./taal.svelte";
-  import { AFTEL_VANAF_S, DRINGEND_VANAF_S, restDeel, restSeconden } from "./denktijd";
+  import { AFTEL_VANAF_S, DRINGEND_VANAF_S, denktijdKlok, restDeel, restSeconden } from "./denktijd";
 
   // De beurt van het Potje voor schermlezers (taak 179): op de tafel staat de beurt op de jade aanwijzer, en deze balk is
   // onzichtbaar. Per Speler zijn kleur en naam, wie aan de beurt is, een overgeslagen beurt en met een Denktijd de laatste
@@ -40,11 +40,8 @@
 
   const telt = $derived(denktijd !== null && deadline !== null && aan !== null);
   let nu = $state(Date.now());
-  $effect(() => {
-    if (!telt) return;
-    nu = Date.now();
-    const klok = setInterval(() => (nu = Date.now()), 250);
-    return () => clearInterval(klok);
+  $effect.pre(() => {
+    if (telt) return denktijdKlok(deadline!, (t) => (nu = t));
   });
   const seconden = $derived(telt ? restSeconden(deadline!, nu) : null);
   /** 27 wordt 0:27. */

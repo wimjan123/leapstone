@@ -343,12 +343,13 @@ export function liveAdres(potjeId: number): string {
 
 /**
  * Eén live verbinding (WebSocket). Stuurt eerst de sleutel; daarna komt elke stand en elk Bericht
- * als `{"soort": "stand" | "bericht", "data": ...}`. Geeft de sluitcode als de verbinding dicht is.
+ * als `{"soort": "stand" | "bericht", "data": ...}`. Geeft de sluitcode als de verbinding dicht is. Gaat `einde` af, dan sluit
+ * hij meteen en wacht niet op het afscheid van de server: van een oude verbinding komt daarna niets meer binnen.
  */
 function liveVerbinding(
   sleutel: string,
   potjeId: number,
-  stop: AbortSignal,
+  einde: AbortSignal,
   opStand: (s: Stand, eerste: boolean) => void,
   opBericht: (b: Bericht) => void,
 ): Promise<number> {
@@ -371,8 +372,15 @@ function liveVerbinding(
         // Nog niet open of al dicht: de controle hierboven sluit hem straks.
       }
     }, PING_MS);
-    const opStop = () => sluit();
-    stop.addEventListener("abort", opStop, { once: true });
+    const opEinde = () => {
+      clearInterval(ping);
+      // Ging hij nog open, dan sluit hij alsnog meteen, zonder zich aan te melden.
+      ws.onopen = sluit;
+      ws.onmessage = ws.onclose = null;
+      sluit();
+      klaar(1000);
+    };
+    einde.addEventListener("abort", opEinde, { once: true });
     ws.onopen = () => ws.send(JSON.stringify({ sleutel }));
     ws.onmessage = (e: MessageEvent) => {
       laatst = Date.now();
@@ -389,7 +397,7 @@ function liveVerbinding(
     };
     ws.onclose = (e: CloseEvent) => {
       clearInterval(ping);
-      stop.removeEventListener("abort", opStop);
+      einde.removeEventListener("abort", opEinde);
       klaar(e.code);
     };
   });
@@ -401,6 +409,9 @@ const STOP_CODES = [4401, 4403, 4404];
 /**
  * Volgt een Potje live. Valt de verbinding weg, dan wacht hij steeds langer, haalt de stand
  * opnieuw op en verbindt weer. Stopt bij 401, 403 of 404. Geeft een functie terug om te stoppen.
+ *
+ * Is de app niet in beeld, dan rust hij: de verbinding gaat dicht en er loopt geen timer, zodat de telefoon kan slapen. Dat is
+ * geen verloren verbinding, dus `opVerbonden(false)` blijft uit. Terug in beeld verbindt hij meteen; de server stuurt dan de hele stand.
  */
 export function volgPotje(
   sleutel: string,
@@ -416,21 +427,54 @@ export function volgPotje(
     wacht?: number[];
   },
 ): () => void {
-  const stop = new AbortController();
   const wacht = opties.wacht ?? TERUGVAL_MS;
-  const slaap = (ms: number) =>
-    new Promise<void>((klaar) => {
-      const t = setTimeout(klaar, ms);
-      stop.signal.addEventListener("abort", () => (clearTimeout(t), klaar()), { once: true });
+  const verborgen = () => document.visibilityState === "hidden";
+  let gestopt = false;
+  let poging = 0;
+  /** Sluit de live verbinding van nu. */
+  let verbinding = new AbortController();
+  /** Beëindigt het wachten van nu (`rust`). */
+  let wek = () => {};
+  /** Wacht `ms`, of zonder `ms` tot iets hem wekt. Waar als hij gewekt is. */
+  const rust = (ms?: number) =>
+    new Promise<boolean>((klaar) => {
+      const t = ms === undefined ? undefined : setTimeout(() => klaar(false), ms);
+      wek = () => (clearTimeout(t), klaar(true));
     });
+  const opZicht = () => {
+    poging = 0;
+    if (verborgen()) verbinding.abort();
+    wek();
+  };
+  const opOnline = () => {
+    poging = 0;
+    wek();
+  };
+  document.addEventListener("visibilitychange", opZicht);
+  window.addEventListener("online", opOnline);
+  const stop = () => {
+    gestopt = true;
+    document.removeEventListener("visibilitychange", opZicht);
+    window.removeEventListener("online", opOnline);
+    verbinding.abort();
+    wek();
+  };
+  const fout = (e: ApiFout) => {
+    stop();
+    opties.opFout(e);
+  };
   (async () => {
-    let poging = 0;
-    while (!stop.signal.aborted) {
+    while (!gestopt) {
+      if (verborgen()) {
+        await rust();
+        continue;
+      }
+      const deze = (verbinding = new AbortController());
       try {
         const code = await liveVerbinding(
           sleutel,
           potjeId,
-          stop.signal,
+          deze.signal,
           (s, eerste) => {
             poging = 0;
             if (eerste) {
@@ -438,7 +482,7 @@ export function volgPotje(
               // Berichten uit de tijd dat we weg waren; een mislukte poging mag de stand niet hinderen.
               if (opties.opBerichten) {
                 haalBerichten(sleutel, potjeId).then(
-                  (l) => !stop.signal.aborted && opties.opBerichten?.(l),
+                  (l) => !gestopt && opties.opBerichten?.(l),
                   () => {},
                 );
               }
@@ -447,28 +491,24 @@ export function volgPotje(
           },
           (b) => opties.opBericht?.(b),
         );
-        if (STOP_CODES.includes(code)) {
-          opties.opFout(new ApiFout(code - 4000, t("online.gameGone")));
-          return;
-        }
+        // Zelf gesloten: gestopt, of niet in beeld.
+        if (deze.signal.aborted) continue;
+        if (STOP_CODES.includes(code)) return fout(new ApiFout(code - 4000, t("online.gameGone")));
       } catch {
         // Geen WebSocket mogelijk: hieronder opnieuw proberen.
       }
-      if (stop.signal.aborted) return;
       opties.opVerbonden(false);
-      await slaap(wacht[Math.min(poging++, wacht.length - 1)]);
-      if (stop.signal.aborted) return;
+      // Gewekt (weer in beeld, of weer internet): meteen verbinden, de server stuurt de stand dan zelf.
+      if (await rust(wacht[Math.min(poging++, wacht.length - 1)])) continue;
       try {
-        opties.opStand(await haalStand(sleutel, potjeId));
+        const s = await Promise.race([haalStand(sleutel, potjeId), rust()]);
+        if (typeof s === "object") opties.opStand(s);
       } catch (e) {
-        if (e instanceof ApiFout && (e.status === 401 || e.status === 404 || e.status === 403)) {
-          opties.opFout(e);
-          return;
-        }
+        if (e instanceof ApiFout && (e.status === 401 || e.status === 404 || e.status === 403)) return fout(e);
       }
     }
   })();
-  return () => stop.abort();
+  return stop;
 }
 
 export const uitnodigingsLink = (code: string) => `${LINK_BASIS}/uitnodiging/${code}`;
