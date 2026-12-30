@@ -32,6 +32,14 @@ function speladres(app: boolean): Plugin {
       const spel = bundel["play/index.html"];
       if (app && spel) spel.fileName = "index.html";
       else if (spel && spel.type === "asset" && typeof spel.source === "string") {
+        // Laad halma_core_bg.wasm parallel met index-*.js zodat de start niet op twee slagen na elkaar wacht.
+        const coreWasm = Object.values(bundel).find((b) => b.type === "asset" && /^assets\/halma_core_bg-.*\.wasm$/.test(b.fileName));
+        if (coreWasm) {
+          spel.source = spel.source.replace(
+            "</head>",
+            `  <link rel="preload" as="fetch" crossorigin href="/${coreWasm.fileName}" />\n  </head>`,
+          );
+        }
         // Een Uitnodiging krijgt dezelfde pagina met een andere voorbeeldkaart (taak 115).
         this.emitFile({ type: "asset", fileName: UITNODIGING_PAGINA, source: uitnodigingHtml(spel.source) });
       }
@@ -91,9 +99,26 @@ function bord3dAanwezig(): Plugin {
   };
 }
 
+// Verliesvrije voorbewerking voor omgevingskaarten (RGB9E5, 4 bytes/beeldpunt): 4 byte-vlakken met delta per vlak.
+function codeerOmgeving(raw: Uint8Array): Uint8Array {
+  const n = raw.length >>> 2;
+  const uit = new Uint8Array(raw.length);
+  for (let p = 0; p < 4; p++) {
+    const off = p * n;
+    let vorig = 0;
+    for (let i = 0; i < n; i++) {
+      const b = raw[(i << 2) + p];
+      uit[off + i] = (b - vorig) & 0xff;
+      vorig = b;
+    }
+  }
+  return uit;
+}
+
 // De WebAssembly van het 3D-bord (17 MB) gaat sterker geperst over de lijn dan Cloudflare doet: een `.wasm.xz` naast het gewone `.wasm`
 // (xz -9e, venster 8 MiB: 3,2 MB tegen 4,7 MB met zstd niveau 3). src/wasmGeperst.ts haalt hem en pakt hem uit terwijl hij binnenkomt;
 // het gewone bestand blijft de terugval en is wat de app (Tauri) gebruikt. Zonder het programma `xz` blijft het bij het gewone bestand.
+// Ook de omgevingskaarten (`omgeving_*.bin`) krijgen een verliesvrij geperste `.bin.xz` (byte-transpositie + delta + xz, -159 kB).
 function wasmGeperst(app: boolean): Plugin {
   return {
     name: "leapstone-wasm-geperst",
@@ -101,12 +126,22 @@ function wasmGeperst(app: boolean): Plugin {
     enforce: "post",
     generateBundle: { order: "post", handler(_opties, bundel) {
       if (app || env.VITEST) return;
-      const wasm = Object.values(bundel).find((b) => b.type === "asset" && /^assets\/halma_bord3d_bg-.*\.wasm$/.test(b.fileName));
-      if (!wasm || wasm.type !== "asset") return;
       const proces = (globalThis as { process?: { getBuiltinModule?: (n: string) => any } }).process;
-      const gedaan = proces?.getBuiltinModule?.("node:child_process")?.spawnSync("xz", ["-9e", "--lzma2=preset=9e,dict=8MiB", "--check=crc32", "-c"], { input: wasm.source, maxBuffer: 1 << 28 });
-      if (!gedaan || gedaan.status !== 0 || !gedaan.stdout?.length) return this.warn("LET OP: het programma xz ontbreekt of faalde: het 3D-bord komt ongeperst (4,7 MB in plaats van 3,2 MB over de lijn).");
-      this.emitFile({ type: "asset", fileName: `${wasm.fileName}.xz`, source: new Uint8Array(gedaan.stdout) });
+      const spawnSync = proces?.getBuiltinModule?.("node:child_process")?.spawnSync;
+      const wasm = Object.values(bundel).find((b) => b.type === "asset" && /^assets\/halma_bord3d_bg-.*\.wasm$/.test(b.fileName));
+      if (wasm && wasm.type === "asset") {
+        const gedaan = spawnSync?.("xz", ["-9e", "--lzma2=preset=9e,dict=8MiB", "--check=crc32", "-c"], { input: wasm.source, maxBuffer: 1 << 28 });
+        if (!gedaan || gedaan.status !== 0 || !gedaan.stdout?.length) this.warn("LET OP: het programma xz ontbreekt of faalde: het 3D-bord komt ongeperst (4,7 MB in plaats van 3,2 MB over de lijn).");
+        else this.emitFile({ type: "asset", fileName: `${wasm.fileName}.xz`, source: new Uint8Array(gedaan.stdout) });
+      }
+      for (const b of Object.values(bundel)) {
+        if (b.type !== "asset" || !/^assets\/halma_bord3d-omgeving_.*\.bin$/.test(b.fileName)) continue;
+        const raw = b.source instanceof Uint8Array ? b.source : new TextEncoder().encode(b.source);
+        const omg = spawnSync?.("xz", ["-9e", "--check=crc32", "-c"], { input: codeerOmgeving(raw), maxBuffer: 1 << 24 });
+        if (omg && omg.status === 0 && omg.stdout?.length) {
+          this.emitFile({ type: "asset", fileName: `${b.fileName}.xz`, source: new Uint8Array(omg.stdout) });
+        }
+      }
     } },
   };
 }
@@ -125,15 +160,42 @@ export default defineConfig(({ mode }) => ({
       registerType: "autoUpdate",
       // De app meldt de service worker zelf aan, na de eerste tafel (main.ts): anders deelt de precache de lijn met het 3D-bord.
       injectRegister: false,
-      includeAssets: ["apple-touch-icon.png", "favicon.png"],
+      includeManifestIcons: false,
       strategies: "injectManifest",
       srcDir: ".",
       filename: "sw.ts",
-      // Het 3D-bord (groot) niet in de precache; sw.ts bewaart hem bij het eerste gebruik.
+      // Het 3D-bord (groot) en niet-noodzakelijke bestanden (andere talen, badges, grote iconen, extra lettertypen)
+      // niet in de precache; sw.ts bewaart ze bij het eerste gebruik.
       injectManifest: {
         globPatterns: ["**/*.{js,css,html,wasm,png,svg,webp,woff2}"],
-        // De Landingspagina (/), de spelregelpagina's (/rules/) en hun beelden horen niet bij het spel offline.
-        globIgnores: ["**/halma_bord3d*", "index.html", "404.html", "**/landing-*", "**/app-store-badge*", "uitnodiging-kaart/**", "rules/**", "guides/**", ...landingTalen.filter((t) => t.adres !== "/").map((t) => `${t.code}/**`)],
+        // De Landingspagina (/), de spelregelpagina's (/rules/), hun beelden en bestanden voor andere talen horen niet in de precache.
+        globIgnores: [
+          "**/halma_bord3d*",
+          "index.html",
+          "404.html",
+          "privacy.html",
+          "terms.html",
+          "uitnodiging.png",
+          "icon-512.png",
+          "icon-maskable-512.png",
+          "apple-touch-icon.png",
+          "badges/**",
+          "fonts/**",
+          "**/landing-*",
+          "**/app-store-badge*",
+          "**/google-play-badge*",
+          "assets/taalpakket-*.js",
+          "assets/knopfont-*.woff2",
+          "assets/Online-*",
+          "**/noto-sans-arabic*",
+          "**/bricolage-grotesque-latin-ext*",
+          "**/bricolage-grotesque-vietnamese*",
+          "**/xz-decompress*",
+          "uitnodiging-kaart/**",
+          "rules/**",
+          "guides/**",
+          ...landingTalen.filter((t) => t.adres !== "/").map((t) => `${t.code}/**`),
+        ],
       },
       devOptions: { enabled: false },
       manifest: {
@@ -155,8 +217,23 @@ export default defineConfig(({ mode }) => ({
       },
     }),
   ],
-  // Keep .wasm as a separate file so the service worker precaches it by name.
-  build: { rollupOptions: { input: mode === "app" ? "play/index.html" : ["play/index.html", ...landingTalen.map(landingBron)] }, assetsInlineLimit: (file) => (file.endsWith(".wasm") ? false : undefined) },
+  // Keep .wasm and .woff2 as separate files; inline zijde.webp so the first screen needs no extra texture request.
+  build: {
+    rollupOptions: {
+      input: mode === "app" ? "play/index.html" : ["play/index.html", ...landingTalen.map(landingBron)],
+      output: {
+        chunkFileNames: (chunk) =>
+          chunk.facadeModuleId && /\/src\/talen\/(?!en\.ts$|register\.ts$)/.test(chunk.facadeModuleId)
+            ? "assets/taalpakket-[name]-[hash].js"
+            : "assets/[name]-[hash].js",
+        assetFileNames: (info) =>
+          info.originalFileNames?.some((n) => n.includes("assets/fonts/knop/"))
+            ? "assets/knopfont-[name]-[hash][extname]"
+            : "assets/[name]-[hash][extname]",
+      },
+    },
+    assetsInlineLimit: (file) => (file.endsWith(".wasm") || file.endsWith(".woff2") ? false : file.endsWith("zijde.webp") ? true : undefined),
+  },
   resolve: mode === "test" ? { conditions: ["browser"] } : undefined,
   // TAURI_DEV_HOST: het adres waarop de emulator of telefoon de dev-server bereikt.
   server: {

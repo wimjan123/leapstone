@@ -1,8 +1,8 @@
 import { beforeAll, describe, expect, it } from "vitest";
 import { LIJSTSCHERMEN } from "./knoppen";
-import { KNOPPEN, MIJN_POTJES, NAAMPLAAT, PLAATMATEN, TITEL, bakKnoppen, bakPlaat, bakPlaatKlaar, bakSpecs, knopTeksten, laadLetters, laadTabel, ontbrekendeTekens, zetDoekMaker, type Ctx, type KnopSpec, type Plaat } from "./index";
+import { KNOPPEN, MIJN_POTJES, NAAMPLAAT, PLAATMATEN, TITEL, bakKnoppen, bakPlaat, bakPlaatKlaar, bakSpecs, knopTeksten, laadLetters, laadTabel, wisPlaatCache, zetDoekMaker, type Ctx, type KnopSpec, type Plaat } from "./index";
 import { TALEN } from "../talen/register";
-import { zetNodeOmgeving } from "./testhulp";
+import { ontbrekendeTekens, zetNodeOmgeving } from "./testhulp";
 import { createCanvas } from "@napi-rs/canvas";
 
 const TALEN_CODES = Object.keys(TALEN);
@@ -348,5 +348,35 @@ describe("een plaat met een bord (Bord kiezen)", () => {
         expect(leeg.y0, wie).toBeLessThan(t.vak.y * 0.3);
       }
     }
+  });
+});
+
+describe("cache en hergebruik in bakSpecs", () => {
+  it("hergebruikt ongewijzigde platen, wist bij taalwissel, slaat tijdplaten over en begrenst op 40", async () => {
+    wisPlaatCache();
+    const spec = KNOPPEN.find((k) => k.id === "computer")!;
+    const [a] = await bakSpecs("en", [spec]);
+    const [b] = await bakSpecs("en", [spec]);
+    expect(b).toBe(a);
+
+    // Taalwissel wist de cache: terug naar Engels bakt opnieuw.
+    await bakSpecs("nl", [spec]);
+    const [c] = await bakSpecs("en", [spec]);
+    expect(c).not.toBe(a);
+    expect(c.beeldpunten).toEqual(a.beeldpunten);
+
+    // Platen met Denktijd worden nooit gecachet.
+    const jade: KnopSpec = { id: "beurt", soort: "jade", sleutels: ["common.yourTurn"], pictogrammen: [], tijd: { rest: 0.5, klok: "0:15" } };
+    const [j1] = await bakSpecs("en", [jade]);
+    const [j2] = await bakSpecs("en", [jade]);
+    expect(j2).not.toBe(j1);
+
+    // LRU-grens van 40: 41 verschillende platen verdringt de eerste.
+    wisPlaatCache();
+    const [eerste] = await bakSpecs("en", [{ id: "lru-0", soort: "toets", sleutels: [], pictogrammen: [], teksten: ["0"] }]);
+    const veertig = Array.from({ length: 40 }, (_, i): KnopSpec => ({ id: `lru-${i + 1}`, soort: "toets", sleutels: [], pictogrammen: [], teksten: [String(i + 1)] }));
+    await bakSpecs("en", veertig);
+    const [opnieuw] = await bakSpecs("en", [{ id: "lru-0", soort: "toets", sleutels: [], pictogrammen: [], teksten: ["0"] }]);
+    expect(opnieuw).not.toBe(eerste);
   });
 });

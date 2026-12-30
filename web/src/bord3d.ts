@@ -14,6 +14,7 @@
  */
 import type { KnopSpec } from "./knopplaten/knoppen";
 import { drieFout } from "./drie.svelte";
+import { laadOmgeving } from "./omgevingGeperst";
 import { startWasm } from "./wasmGeperst";
 
 declare const __HALMA_APP__: boolean;
@@ -102,12 +103,13 @@ async function leesPlaatje(naam: string): Promise<Plaatje> {
   const url = PLAATJES[naam];
   try {
     if (!url) throw new Error(`no image ${naam}`);
-    const antwoord = await fetch(url);
-    if (!antwoord.ok) throw new Error(`${antwoord.status}`);
     if (naam in OMGEVING_MAAT) {
       const maat = OMGEVING_MAAT[naam];
-      return { breedte: maat, hoogte: maat, data: new Uint8Array(await antwoord.arrayBuffer()) };
+      const xz = import.meta.env.PROD && !__HALMA_APP__ ? `${url}.xz` : undefined;
+      return { breedte: maat, hoogte: maat, data: await laadOmgeving(url, xz) };
     }
+    const antwoord = await fetch(url);
+    if (!antwoord.ok) throw new Error(`${antwoord.status}`);
     // Zonder omrekenen van kleur: normaal- en glanskaarten zijn getallen, geen kleuren.
     const beeld = await createImageBitmap(await antwoord.blob(), { colorSpaceConversion: "none", premultiplyAlpha: "none" });
     const { width: b, height: h } = beeld;

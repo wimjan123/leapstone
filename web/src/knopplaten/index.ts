@@ -8,18 +8,28 @@ import { KNOPPEN, NAAMPLAAT, type KnopSpec } from "./knoppen";
 import { laadLetters } from "./letters";
 import { bakPlaatKlaar, type Plaat } from "./plaat";
 
-export { KNOPPEN, MIJN_POTJES, NAAMPLAAT, TITEL, JADE, POTJES_KNOP, LETTER_SLEUTELS, type BordTekening, type KnopSpec, type Pictogram, type Soort } from "./knoppen";
-export { bakPlaat, bakPlaatKlaar, isRtl, PLAATMATEN, STANDAARD_SCHAAL, type Plaat, type PlaatInvoer, type PlaatTekst } from "./plaat";
-export { laadLetters, ontbrekendeTekens, zetLetterLader } from "./letters";
+export { BALK_KOP, KNOPPEN, MIJN_POTJES, NAAMPLAAT, PLAATMATEN, TITEL, JADE, POTJES_KNOP, LETTER_SLEUTELS, type BordTekening, type KnopSpec, type Pictogram, type Soort } from "./knoppen";
+export { bakPlaat, bakPlaatKlaar, isRtl, STANDAARD_SCHAAL, type Plaat, type PlaatInvoer, type PlaatTekst } from "./plaat";
+export { laadLetters, zetLetterLader } from "./letters";
 export { zetDoekMaker, type Ctx } from "./doek";
 export { pasTekst } from "./pas";
 
-/** De tabel van een taal, met het Engels als terugval voor een ontbrekende sleutel. */
-export async function laadTabel(taal: string): Promise<Record<string, string>> {
-  const en = (await TALEN.en.laad()).default;
-  const info = TALEN[taal];
-  if (!info || taal === "en") return en;
-  return { ...en, ...(await info.laad()).default };
+const tabellen = new Map<string, Promise<Record<string, string>>>();
+
+/** De tabel van een taal, met het Engels als terugval voor een ontbrekende sleutel. Gecachet per taal. */
+export function laadTabel(taal: string): Promise<Record<string, string>> {
+  let p = tabellen.get(taal);
+  if (!p) {
+    p = (async () => {
+      const en = (await TALEN.en.laad()).default;
+      const info = TALEN[taal];
+      if (!info || taal === "en") return en;
+      return { ...en, ...(await info.laad()).default };
+    })();
+    p.catch(() => tabellen.delete(taal));
+    tabellen.set(taal, p);
+  }
+  return p;
 }
 
 /** De teksten van een knop in een taal. `{n}` in de naamplaat wordt 1. */
@@ -33,8 +43,42 @@ export async function bakKnoppen(taal: string, opties: { schaal?: number; metNaa
   return bakSpecs(taal, opties.metNaamplaat ? [...KNOPPEN, NAAMPLAAT] : KNOPPEN, opties.schaal);
 }
 
+/** Begrensde LRU-cache voor gebakken platen (maximaal 40 stuks, gewist bij taalwissel; slaat tijdplaten over). */
+const MAX_PLAAT_CACHE = 40;
+let cacheTaal = "";
+const plaatCache = new Map<string, Plaat>();
+
+/** Wist de platencache (voor tests). */
+export function wisPlaatCache(): void {
+  plaatCache.clear();
+  cacheTaal = "";
+}
+
 /** Bakt de platen van een lijst knoppen (zie KnopSpec) voor één taal, in die volgorde. Laadt de lettertypen één keer. */
 export async function bakSpecs(taal: string, lijst: readonly KnopSpec[], schaal?: number): Promise<Plaat[]> {
   const [tabel] = await Promise.all([laadTabel(taal), laadLetters(taal)]);
-  return lijst.map((k) => bakPlaatKlaar({ soort: k.soort, taal, teksten: knopTeksten(k, tabel), pictogrammen: k.pictogrammen, id: k.id, schaal, speler: k.speler, tijd: k.tijd, maat: k.maat, wissel: k.wissel, aan: k.aan, uit: k.uit, bord: k.bord }));
+  if (taal !== cacheTaal) {
+    plaatCache.clear();
+    cacheTaal = taal;
+  }
+  return lijst.map((k) => {
+    const teksten = knopTeksten(k, tabel);
+    if (k.tijd !== undefined) {
+      return bakPlaatKlaar({ soort: k.soort, taal, teksten, pictogrammen: k.pictogrammen, id: k.id, schaal, speler: k.speler, tijd: k.tijd, maat: k.maat, wissel: k.wissel, aan: k.aan, uit: k.uit, bord: k.bord });
+    }
+    const sleutel = JSON.stringify([k.id, k.soort, teksten, k.pictogrammen, schaal ?? null, k.speler ?? null, k.maat ?? null, k.wissel ?? false, k.aan ?? null, k.uit ?? false, k.bord ?? null]);
+    const uitCache = plaatCache.get(sleutel);
+    if (uitCache) {
+      plaatCache.delete(sleutel);
+      plaatCache.set(sleutel, uitCache);
+      return uitCache;
+    }
+    const plaat = bakPlaatKlaar({ soort: k.soort, taal, teksten, pictogrammen: k.pictogrammen, id: k.id, schaal, speler: k.speler, maat: k.maat, wissel: k.wissel, aan: k.aan, uit: k.uit, bord: k.bord });
+    if (plaatCache.size >= MAX_PLAAT_CACHE) {
+      const oudste = plaatCache.keys().next().value;
+      if (oudste !== undefined) plaatCache.delete(oudste);
+    }
+    plaatCache.set(sleutel, plaat);
+    return plaat;
+  });
 }

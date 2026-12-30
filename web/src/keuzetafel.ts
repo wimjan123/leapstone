@@ -6,8 +6,7 @@
  * Zie docs/bord3d.md, "De keuzeschermen als tafel".
  */
 import { bordje } from "./bordje";
-import { NAAMPLAAT, type BordTekening, type KnopSpec } from "./knopplaten/knoppen";
-import { PLAATMATEN } from "./knopplaten/plaat";
+import { NAAMPLAAT, PLAATMATEN, type BordTekening, type KnopSpec } from "./knopplaten/knoppen";
 import { BALK_D, keuzeBalk } from "./keuzebalk";
 import type { Voorwerp } from "./voorwerpen";
 import { schermPunt } from "./spelers";

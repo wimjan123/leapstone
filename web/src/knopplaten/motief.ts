@@ -43,7 +43,7 @@ function catmull(p: Punt[], n = 16): Punt[] {
  * Geeft de onderdelen terug als padfuncties, zodat de Laag ze als reliëf of als goud kan tekenen:
  * { lijf, kop, poten: [{pad, breed}], klauwen, kam, manen, hoorns, snor, schubben, buik, oog, bek, parel }
  */
-export function draak() {
+function bouwDraak() {
   const lijn = catmull([[-1.62, 0.78], [-1.5, 0.3], [-1.22, -0.38], [-0.62, -0.74], [-0.02, -0.42], [-0.06, 0.22], [0.42, 0.72], [0.98, 0.52], [1.02, -0.06], [0.74, -0.5]], 18);
   const N = lijn.length;
   // Lengte langs de lijn en de dikte: dunne staart, dik lijf, iets dunnere hals.
@@ -195,6 +195,14 @@ export function draak() {
   };
   const parelKrul = (c: Ctx) => { krul(c, parelPlek[0], parelPlek[1], 0.01, 0.085, 0, 420, true, 20); };
   return { lijf, kam, staart, poten, klauwen, vlammen, kop, hoorns, manen, snor, oog, pupil, bek, schubben, buik, parel, parelVlam, parelKrul };
+}
+
+type DraakPaden = ReturnType<typeof bouwDraak>;
+let draakCache: DraakPaden | null = null;
+
+/** Gecachte draak-paden: één keer berekend bij het eerste gebruik. */
+export function draak(): DraakPaden {
+  return (draakCache ??= bouwDraak());
 }
 
 // ---------- Pictogrammen: lijnen op een raster van 24, één lijndikte ----------

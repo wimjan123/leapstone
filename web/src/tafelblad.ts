@@ -4,8 +4,7 @@
  * onderaan de rij met Back (links) en de andere knoppen als voorwerpen. De plaat ligt over het bord heen (het bord is hier niet nodig). Zie docs/bord3d.md,
  * "Lijsten op een plaat".
  */
-import { PLAATMATEN } from "./knopplaten/plaat";
-import type { KnopSpec, Pictogram } from "./knopplaten/knoppen";
+import { PLAATMATEN, type KnopSpec, type Pictogram } from "./knopplaten/knoppen";
 import type { Sleutel } from "./taal.svelte";
 import { TERUG_MAAT, TERUG_RAND, TERUG_TUSSEN, TERUG_X, terugVoorwerp } from "./terugplek";
 import type { Voorwerp } from "./voorwerpen";

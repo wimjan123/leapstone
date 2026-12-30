@@ -1,10 +1,9 @@
 // De plaatjes van de keuzebalk (William, 2026-11-12): de balk met het kopje, en de toetsen gekozen en niet gekozen.
 import { beforeAll, describe, expect, it } from "vitest";
-import { bakPlaatKlaar, laadLetters, laadTabel, ontbrekendeTekens, type Plaat } from "./index";
-import { KEUZEBALK_SLEUTELS } from "./knoppen";
-import { BALK_KOP } from "./plaat";
+import { bakPlaatKlaar, laadLetters, laadTabel, type Plaat } from "./index";
+import { BALK_KOP, KEUZEBALK_SLEUTELS } from "./knoppen";
 import { TALEN } from "../talen/register";
-import { zetNodeOmgeving } from "./testhulp";
+import { ontbrekendeTekens, zetNodeOmgeving } from "./testhulp";
 
 const TALEN_CODES = Object.keys(TALEN);
 

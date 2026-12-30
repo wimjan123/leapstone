@@ -94,7 +94,7 @@ export function pasTekst(meet: Meet, tekst: string, o: PasOpties): PasUitkomst {
     const hoogteGrens = o.hoogte / (regels.length * o.regelhoogte);
     let grootte = Math.min(o.grootste, hoogteGrens, wmax > 0 ? o.breedte / wmax : Infinity);
     // Afronding van het meten kan een fractie te breed zijn: maak iets kleiner tot het past.
-    while (grootte > 0.01 && Math.max(...regels.map(meet)) * grootte > o.breedte + 1e-9) grootte *= 0.99;
+    while (grootte > 0.01 && wmax * grootte > o.breedte + 1e-9) grootte *= 0.99;
     return { regels, grootte, blokbreedte: wmax * grootte };
   };
   opties.push(maak([schoon]));

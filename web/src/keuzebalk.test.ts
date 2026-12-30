@@ -1,6 +1,6 @@
 // De keuzebalk van de keuzeschermen (William, 2026-11-12): een balk van zwart lak met een kopje en de keuzes als toetsen erop.
 import { expect, test } from "vitest";
-import { BALK_KOP } from "./knopplaten/plaat";
+import { BALK_KOP } from "./knopplaten/knoppen";
 import { keuzeBalk } from "./keuzebalk";
 
 const keuzes = [2, 3, 4, 6].map((n) => ({ id: `aantal${n}`, tekst: String(n), gekozen: n === 4 }));

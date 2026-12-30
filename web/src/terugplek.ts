@@ -5,8 +5,7 @@
  * Alleen een scherm dat zelf al zijn rij vult met een bredere breedte (Bord kiezen) geeft een grotere `rand` mee; Back wordt dan
  * even veel groter, zodat hij op het scherm even groot en op dezelfde plek staat.
  */
-import { LIJSTSCHERMEN, type KnopSpec } from "./knopplaten/knoppen";
-import { PLAATMATEN } from "./knopplaten/plaat";
+import { LIJSTSCHERMEN, PLAATMATEN, type KnopSpec } from "./knopplaten/knoppen";
 import type { Voorwerp } from "./voorwerpen";
 
 /** De halve breedte van de rij knoppen: de breedte van het bord (beslag tot beslag). Back ligt met zijn linkerkant hier. */

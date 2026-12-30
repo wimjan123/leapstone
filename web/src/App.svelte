@@ -1,3 +1,16 @@
+<script lang="ts" module>
+  let onlineBel: Promise<typeof import("./Online.svelte")> | undefined;
+  let puzzelBel: Promise<typeof import("./Puzzel.svelte")> | undefined;
+  const laadOnline = () => (onlineBel ??= import("./Online.svelte").catch((f) => { onlineBel = undefined; throw f; }));
+  const laadPuzzel = () => (puzzelBel ??= import("./Puzzel.svelte").catch((f) => { puzzelBel = undefined; throw f; }));
+  // In Vitest kost de eerste dynamische transformatie van Online.svelte ~1 s (net boven de 1 s-grens van findBy):
+  // start de import daar alvast bij module-import; in productie wordt deze regel dood weggehaald.
+  if (import.meta.env.MODE === "test") {
+    void laadOnline();
+    void laadPuzzel();
+  }
+</script>
+
 <script lang="ts">
   import { SPEL_PAD } from "./omgeving";
   import { krimp } from "./krimp";
@@ -6,8 +19,6 @@
   import { Potje } from "./wasm/halma_core.js";
   import Bord3D from "./Bord3D.svelte";
   import Fout3D from "./Fout3D.svelte";
-  import Online from "./Online.svelte";
-  import Puzzel from "./Puzzel.svelte";
   import Prestatiebalkje from "./Prestatiebalkje.svelte";
   import Speluitleg from "./Speluitleg.svelte";
   import { TikNaarZet } from "./tiknaarzet.svelte";
@@ -251,15 +262,19 @@
   {#if geen3d}
     <Fout3D reden={geen3d} />
   {:else if online}
-    <Online code={uitnodigingCode} begin={onlineBegin}
-      terug={naarStart}
-      speluitleg={() => {
-        online = false;
-        uitleg = true;
-      }}
-    />
+    {#await laadOnline() then { default: Online }}
+      <Online code={uitnodigingCode} begin={onlineBegin}
+        terug={naarStart}
+        speluitleg={() => {
+          online = false;
+          uitleg = true;
+        }}
+      />
+    {/await}
   {:else if puzzel}
-    <Puzzel terug={() => (puzzel = false)} />
+    {#await laadPuzzel() then { default: Puzzel }}
+      <Puzzel terug={() => (puzzel = false)} />
+    {/await}
   {:else if uitleg}
     <Speluitleg
       terug={() => (uitleg = false)}

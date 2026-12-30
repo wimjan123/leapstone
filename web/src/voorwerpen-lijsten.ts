@@ -4,8 +4,7 @@
  * daaronder een grote plaat van porselein of lak waarop gewone, scrolbare HTML-tekst staat, en onderaan de knoppen als platen.
  * Zie docs/bord3d.md, "Lijstschermen".
  */
-import { LIJSTSCHERMEN } from "./knopplaten/knoppen";
-import { PLAATMATEN } from "./knopplaten/plaat";
+import { LIJSTSCHERMEN, PLAATMATEN } from "./knopplaten/knoppen";
 import { TERUG_RAND, terugVoorwerp } from "./terugplek";
 import type { Vak, Voorwerp } from "./voorwerpen";
 import { naarKolom } from "./kolom";

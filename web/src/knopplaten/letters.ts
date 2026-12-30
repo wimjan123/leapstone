@@ -3,10 +3,9 @@
  * web/src/assets/fonts/knop/, verkleind tot de tekens van de knopteksten: scripts/knopletters.mjs. Het Latijnse
  * bestand (Latijn, Grieks, Cyrillisch) staat er altijd achter, voor cijfers en losse Latijnse woorden.
  */
-import manifest from "../assets/fonts/knop/letters.json";
 import { LATIJN, groepVoorTaal, type LetterGroep } from "./letterdata";
 
-const bestanden = import.meta.glob("../assets/fonts/knop/*.woff2", { query: "?url", import: "default" }) as Record<string, () => Promise<string>>;
+const bestanden = import.meta.glob("../assets/fonts/knop/*.woff2", { query: "?url", import: "default", eager: true }) as Record<string, string>;
 
 /** Registreert één lettertype. In de browser is dat een FontFace; tests geven hun eigen lader (zetLetterLader). */
 export type LetterLader = (familie: string, url: string) => Promise<void>;
@@ -31,7 +30,7 @@ function laadGroep(g: LetterGroep): Promise<void> {
     const sleutel = `../assets/fonts/knop/${g.id}.woff2`;
     const url = bestanden[sleutel];
     if (!url) throw new Error(`Lettertype ${g.id} ontbreekt. Draai: node scripts/knopletters.mjs`);
-    p = url().then((u) => lader(g.familie, u));
+    p = lader(g.familie, url);
     p.catch(() => geladen.delete(g.id));
     geladen.set(g.id, p);
   }
@@ -49,11 +48,4 @@ export function letterFont(taal: string, px: number): string {
   const g = groepVoorTaal(taal);
   const fam = g === LATIJN ? `"${LATIJN.familie}"` : `"${g.familie}", "${LATIJN.familie}"`;
   return `700 ${px}px ${fam}, sans-serif`;
-}
-
-/** Tekens van een tekst die in geen enkel lettertype van deze taal zitten (spaties tellen niet). Een lege lijst is goed. */
-export function ontbrekendeTekens(taal: string, tekst: string): string[] {
-  const g = groepVoorTaal(taal);
-  const sets = [(manifest as Record<string, string>)[g.id] ?? "", (manifest as Record<string, string>)[LATIJN.id] ?? ""];
-  return [...new Set([...tekst].filter((ch) => ch.trim() !== "" && !sets.some((s) => s.includes(ch))))];
 }
