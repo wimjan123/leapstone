@@ -229,7 +229,7 @@
     const eigen = untrack(() => stand.laatste_zet?.plek === mijnPlek);
     meldBeweging(b, { tegenstander: !eigen });
   });
-  // Een nieuwe Prestatie (taak 174): na mijn eigen Zet en na het einde van het Potje vraagt de app de server wat er bij kwam.
+  // Een nieuwe Prestatie (taak 174): bij een mogelijke Prestatie na mijn Zet en bij het einde van het Potje vraagt de app de server wat er bij kwam.
   // Bij het openen telt alles wat de server al heeft als bekend, dus ook een Potje dat al klaar was geeft geen balkje.
   onMount(() => void neemBasis(sleutel, ikId));
   let prestatieVersie = untrack(() => stand.versie);
@@ -242,7 +242,7 @@
     const eindeNu = afgelopen && !prestatieAfgelopen;
     prestatieVersie = Math.max(prestatieVersie, v);
     prestatieAfgelopen = afgelopen;
-    if (nieuw || eindeNu) void meldNieuwePrestaties(untrack(() => sleutel), untrack(() => ikId));
+    if (eindeNu || (nieuw && stand.prestatie_mogelijk !== false)) void meldNieuwePrestaties(untrack(() => sleutel), untrack(() => ikId));
   });
   // Ik ben aan de beurt geworden terwijl de app open is: één duidelijke korte trilling, na de Zet van de tegenstander.
   // Niet bij het openen van een Potje waarin ik al aan de beurt ben.

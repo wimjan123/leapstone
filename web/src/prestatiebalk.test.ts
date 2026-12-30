@@ -128,3 +128,16 @@ test("het balkje geeft geluid en een tik, met de bestaande instellingen", () => 
   expect(klanken({ soort: "prestatie" }).length).toBeGreaterThan(0);
   expect(trilling({ soort: "prestatie" })?.tikken).toEqual(["stevig"]);
 });
+
+test("een gewone Zet vraagt geen Prestaties op als de server dat al uitsluit", async () => {
+  const p = await openPotje();
+  const stand = server.stand.bind(server);
+  vi.spyOn(server, "stand").mockImplementation((potje) => ({ ...stand(potje), prestatie_mogelijk: false }));
+  await speelEenZet(p);
+  await screen.findByText("Ben", { selector: "strong" });
+  expect(server.verzoeken.filter((v) => v === "GET /api/prestaties")).toHaveLength(1);
+  // Het einde telt ook als de tegenstander opgeeft.
+  await server.fetch("/api/potjes/1/opgeven", { method: "POST", headers: { Authorization: `Bearer ${server.spelers[1].sleutel}` } });
+  await screen.findByText("You won!");
+  await waitFor(() => expect(server.verzoeken.filter((v) => v === "GET /api/prestaties")).toHaveLength(2));
+});

@@ -5,6 +5,7 @@ import { initSync } from "./wasm/halma_core.js";
 import App from "./App.svelte";
 import { nep } from "./nep-bord3d";
 import { NepServer } from "./nep-server";
+import { bewaarSpeler, meldTaal, wisLokaleSpeler } from "./online";
 import { zetTaal } from "./taal.svelte";
 import { codeInvullenTafel, naamTafel } from "./voorwerpen-lijsten";
 
@@ -238,4 +239,30 @@ test("een volle of onbekende uitnodiging geeft een duidelijke melding", async ()
   history.replaceState(null, "", "/uitnodiging/NOPE");
   render(App);
   expect((await screen.findByRole("alert")).textContent).toContain("does not exist");
+});
+
+test("alleen een gelukt taalverzoek telt, per Speler en tot het wissen van de lokale Speler", async () => {
+  const anna = server.voegSpelerToe("Anna");
+  const ben = server.voegSpelerToe("Ben");
+  bewaarSpeler(anna);
+  vi.mocked(fetch).mockRejectedValueOnce(new Error("offline"));
+  await meldTaal();
+  await meldTaal();
+  await meldTaal();
+  expect(fetch).toHaveBeenCalledTimes(2);
+  expect(server.talen.get(anna.speler_id)).toBe("en");
+  try {
+    await zetTaal("nl", false);
+    await meldTaal();
+    expect(server.talen.get(anna.speler_id)).toBe("nl");
+    bewaarSpeler(ben);
+    await meldTaal();
+    expect(server.talen.get(ben.speler_id)).toBe("nl");
+    wisLokaleSpeler();
+    expect(localStorage.getItem("leapstone.gemeldeTaal")).toBeNull();
+    await meldTaal();
+    expect(fetch).toHaveBeenCalledTimes(4);
+  } finally {
+    await zetTaal("en", false);
+  }
 });

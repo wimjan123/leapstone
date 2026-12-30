@@ -33,6 +33,12 @@ pub enum Gebeurtenis {
 }
 
 impl Gebeurtenis {
+    /// Ook bij het einde kan er een alarm wegvallen.
+    pub fn wijzigt_alarm(&self) -> bool {
+        matches!(self, Self::Stand { stand, .. } if stand.denktijd_s.is_some()
+            || stand.zoek_tot_ms.is_some() || stand.spelers.iter().any(|s| s.speler.computer.is_some()))
+    }
+
     /// Het Potje waar de live verbindingen bij horen; een Vriendverzoek of Uitdaging hoort bij geen Potje.
     pub fn potje_id(&self) -> Option<i64> {
         match self {
@@ -397,6 +403,8 @@ mod tests {
         let (s, _, g) = t.vraag("POST", &format!("/potjes/{id}/zetten"), Some(&ann), Some(eerste_zet()));
         assert_eq!(s, 200);
         let [Gebeurtenis::Stand { stand, beurt_door }] = &g[..] else { panic!("verwacht één stand: {g:?}") };
+        assert!(!g[0].wijzigt_alarm());
+        assert_eq!(stand.prestatie_mogelijk, Some(false));
         assert_eq!((stand.versie, stand.aan_de_beurt, *beurt_door), (1, Some(2), Some(ann_id)));
         assert_eq!(serde_json::from_str::<Value>(&g[0].json()).unwrap()["data"]["versie"], 1);
 
@@ -455,6 +463,7 @@ mod tests {
 
         t.nu.store(start + 30_000, Ordering::SeqCst);
         let g = tik(&mut t.o).unwrap();
+        assert!(g[0].wijzigt_alarm());
         let [Gebeurtenis::Stand { stand, beurt_door: Some(-1) }] = &g[..] else { panic!("verwacht één overgeslagen beurt: {g:?}") };
         assert_eq!(stand.potje_id, id);
         assert_eq!(stand.aan_de_beurt, Some(2));
@@ -726,6 +735,17 @@ mod tests {
         let vol: Vec<_> = g.iter().filter_map(|x| if let Gebeurtenis::Stand { stand, .. } = x { Some((stand.potje_id, stand.spelers.len())) } else { None }).collect();
         assert!(vol.contains(&(id, 4)), "{vol:?}");
         assert!(!g.iter().any(|x| x.json().to_lowercase().contains("computer")));
+    }
+
+    #[test]
+    fn zonder_denktijd_plant_alleen_een_computerspeler_een_alarm() {
+        let mut t = Test::nieuw();
+        let (ann, id) = t.speler("Ann");
+        let p = t.o.maak_potje(id, "ster", 2, None).unwrap();
+        voeg_computerspeler_toe(&mut t.o, p.potje_id).unwrap();
+        let (_, _, g) = t.vraag("POST", &format!("/potjes/{}/zetten", p.potje_id), Some(&ann), Some(eerste_zet()));
+        assert!(g[0].wijzigt_alarm());
+        assert!(t.o.volgende_deadline().unwrap().is_some());
     }
 
     #[test]
