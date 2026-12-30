@@ -12,3 +12,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 wasm-bindgen = "0.2"
+
+# wasm-opt met -Os voor `--profile wasm-release`: kleiner dan standaard -O zonder snelheidsverlies.
+[package.metadata.wasm-pack.profile.custom]
+wasm-opt = ["-Os", "--enable-bulk-memory", "--enable-nontrapping-float-to-int", "--enable-sign-ext", "--enable-mutable-globals", "--enable-reference-types", "--enable-multivalue"]

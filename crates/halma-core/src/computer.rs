@@ -4,8 +4,10 @@
 //! elk bord. Voortgang van een Steen is de afstand over het bord vanaf het
 //! startpunt van de Speler. Hoe verder, hoe beter.
 
-use crate::board::Board;
-use crate::game::{Game, PlayerState, destinations_on};
+use crate::board::{Board, BordSoort};
+use crate::game::{Game, PlayerState, can_move, destinations_bitset_bezet};
+use std::cmp::Ordering;
+use std::sync::OnceLock;
 
 /// Hoe sterk de Computerspeler speelt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,8 +76,8 @@ struct Progress {
 impl Progress {
     fn new(game: &Game) -> Progress {
         let board = game.board();
-        let mut per_player = Vec::new();
-        let mut max = Vec::new();
+        let mut per_player = Vec::with_capacity(game.player_count());
+        let mut max = Vec::with_capacity(game.player_count());
         for p in 0..game.player_count() {
             // Vooral de afstand tot het doel, met een beetje afstand vanaf het startpunt.
             // Alleen de afstand vanaf het startpunt geeft vlakke stukken op het
@@ -94,6 +96,21 @@ impl Progress {
         }
         Progress { per_player, max }
     }
+}
+
+/// De eenmalig uitgerekende voortgangstabel voor dit bord en aantal Spelers.
+fn voortgang(game: &Game) -> &'static Progress {
+    static VOORTGANG: [OnceLock<Progress>; 6] = [const { OnceLock::new() }; 6];
+    let idx = match (game.board().soort(), game.player_count()) {
+        (BordSoort::Ster, 2) => 0,
+        (BordSoort::Ster, 3) => 1,
+        (BordSoort::Ster, 4) => 2,
+        (BordSoort::Ster, 6) => 3,
+        (BordSoort::Vierkant, 2) => 4,
+        (BordSoort::Vierkant, 4) => 5,
+        _ => unreachable!("onbekend bord of spelersaantal"),
+    };
+    VOORTGANG[idx].get_or_init(|| Progress::new(game))
 }
 
 /// Afstand in stappen over de buren, vanaf een groep vakken.
@@ -117,63 +134,109 @@ fn distances(board: &Board, sources: &[usize]) -> Vec<f64> {
     dist
 }
 
-/// Alle Zetten van een Speler in een stand, met hun score.
-fn moves_for(game: &Game, prog: &Progress, stones: &[Option<usize>], player: usize) -> Vec<Move> {
+/// Loopt alle Zetten van `player` langs in vaste oplopende volgorde `(from, to)`, zonder heap-allocatie.
+/// Wijzigt `bezet` alleen tijdelijk en zet het altijd weer terug.
+fn for_each_move(
+    board: &Board,
+    prog: &Progress,
+    bezet: &mut [u64; 4],
+    own_mask: &[u64; 4],
+    goal_mask: &[u64; 4],
+    player: usize,
+    mut doe: impl FnMut(Move),
+) {
     let p = &prog.per_player[player];
-    let in_goal = game.goal_cells(player);
-    let mut moves = Vec::new();
-    let trapped_before = trapped(game, stones, player);
-    for from in 0..stones.len() {
-        if stones[from] != Some(player) {
-            continue;
-        }
-        // Wie achterblijft moet vooruit: kleine bonus voor het verzetten van achterste Stenen.
-        let lag = 0.05 * (prog.max[player] - p[from]).max(0.0);
-        for to in destinations_on(game.board(), stones, from) {
-            let mut score = p[to] - p[from] + lag;
-            // Een Steen die al in het doel staat, verlaat dat niet voor een kleine winst.
-            if in_goal.contains(&from) && !in_goal.contains(&to) {
-                score -= 2.0;
+    let max_p = prog.max[player];
+    let enemy_in_goal = [
+        (bezet[0] & !own_mask[0]) & goal_mask[0],
+        (bezet[1] & !own_mask[1]) & goal_mask[1],
+        (bezet[2] & !own_mask[2]) & goal_mask[2],
+        (bezet[3] & !own_mask[3]) & goal_mask[3],
+    ];
+    let has_enemy_in_goal =
+        (enemy_in_goal[0] | enemy_in_goal[1] | enemy_in_goal[2] | enemy_in_goal[3]) != 0;
+    let trapped_before = if has_enemy_in_goal {
+        trapped_bezet(board, bezet, &enemy_in_goal)
+    } else {
+        0
+    };
+
+    for (from_wi, &from_word) in own_mask.iter().enumerate() {
+        let mut fw = from_word;
+        let from_base = from_wi << 6;
+        while fw != 0 {
+            let from_tz = fw.trailing_zeros() as usize;
+            fw &= fw - 1;
+            let from = from_base + from_tz;
+            let from_bit = 1u64 << from_tz;
+            let from_in_goal = goal_mask[from_wi] & from_bit != 0;
+            // Wie achterblijft moet vooruit: kleine bonus voor het verzetten van achterste Stenen.
+            let lag = 0.05 * (max_p - p[from]).max(0.0);
+            let dest = destinations_bitset_bezet(board, bezet, from);
+            for (to_wi, &to_word) in dest.iter().enumerate() {
+                let mut tw = to_word;
+                let to_base = to_wi << 6;
+                while tw != 0 {
+                    let to_tz = tw.trailing_zeros() as usize;
+                    tw &= tw - 1;
+                    let to = to_base + to_tz;
+                    let to_bit = 1u64 << to_tz;
+                    let mut score = p[to] - p[from] + lag;
+                    // Een Steen die al in het doel staat, verlaat dat niet voor een kleine winst.
+                    if from_in_goal && goal_mask[to_wi] & to_bit == 0 {
+                        score -= 2.0;
+                    }
+                    // Sluit de Zet een tegenstander op in mijn doel? Dan kan hij nooit weg en geraken we vast.
+                    // Maakt de Zet er juist een vrij, dan is dat een beetje goed.
+                    if has_enemy_in_goal && (trapped_before > 0 || p[to] > p[from] - 1.0) {
+                        bezet[from_wi] ^= from_bit;
+                        bezet[to_wi] ^= to_bit;
+                        let trapped_after = trapped_bezet(board, bezet, &enemy_in_goal);
+                        bezet[to_wi] ^= to_bit;
+                        bezet[from_wi] ^= from_bit;
+                        // Opsluiten kost meer dan vrijlaten oplevert, anders gaat hij heen en weer.
+                        let change = trapped_after as f64 - trapped_before as f64;
+                        score -= if change > 0.0 {
+                            3.0 * change
+                        } else {
+                            1.0 * change
+                        };
+                    }
+                    doe(Move { from, to, score });
+                }
             }
-            // Sluit de Zet een tegenstander op in mijn doel? Dan kan hij nooit weg en geraken we vast.
-            // Maakt de Zet er juist een vrij, dan is dat een beetje goed.
-            if trapped_before > 0 || p[to] > p[from] - 1.0 {
-                let mut after = stones.to_vec();
-                after[from] = None;
-                after[to] = Some(player);
-                // Opsluiten kost meer dan vrijlaten oplevert, anders gaat hij heen en weer.
-                let change = trapped(game, &after, player) as f64 - trapped_before as f64;
-                score -= if change > 0.0 {
-                    3.0 * change
-                } else {
-                    1.0 * change
-                };
-            }
-            moves.push(Move { from, to, score });
         }
     }
-    moves
 }
 
-/// Het aantal Stenen van tegenstanders in het doel van `player` dat niet meer kan bewegen.
-fn trapped(game: &Game, stones: &[Option<usize>], player: usize) -> usize {
-    game.goal_cells(player)
-        .iter()
-        .filter(|&&c| stones[c].is_some_and(|o| o != player))
-        .filter(|&&c| destinations_on(game.board(), stones, c).is_empty())
-        .count()
+/// Het aantal Stenen in `enemy_in_goal` dat niet meer kan bewegen.
+#[inline]
+fn trapped_bezet(board: &Board, bezet: &[u64; 4], enemy_in_goal: &[u64; 4]) -> usize {
+    let mut aantal = 0;
+    for (wi, &word) in enemy_in_goal.iter().enumerate() {
+        let mut w = word;
+        let base = wi << 6;
+        while w != 0 {
+            let tz = w.trailing_zeros() as usize;
+            w &= w - 1;
+            if !can_move(board, bezet, base + tz) {
+                aantal += 1;
+            }
+        }
+    }
+    aantal
 }
 
-fn best_score(moves: &[Move]) -> f64 {
-    moves
-        .iter()
-        .map(|m| m.score)
-        .fold(f64::NEG_INFINITY, f64::max)
-}
-
-fn apply(stones: &mut [Option<usize>], m: &Move, player: usize) {
-    stones[m.from] = None;
-    stones[m.to] = Some(player);
+#[inline]
+fn apply_bitsets(bezet: &mut [u64; 4], own_mask: &mut [u64; 4], m: Move) {
+    let from_w = m.from >> 6;
+    let from_b = 1u64 << (m.from & 63);
+    let to_w = m.to >> 6;
+    let to_b = 1u64 << (m.to & 63);
+    bezet[from_w] ^= from_b;
+    bezet[to_w] ^= to_b;
+    own_mask[from_w] ^= from_b;
+    own_mask[to_w] ^= to_b;
 }
 
 /// Kies een Zet voor de Speler die aan de beurt is: `(van, naar)`.
@@ -183,9 +246,28 @@ pub fn choose_move(game: &Game, level: Level, rng: &mut Rng) -> Option<(usize, u
         return None;
     }
     let me = game.current_player();
-    let stones: Vec<Option<usize>> = (0..game.board().len()).map(|c| game.stone_at(c)).collect();
-    let prog = Progress::new(game);
-    let mut moves = moves_for(game, &prog, &stones, me);
+    let board = game.board();
+    let mut bezet = [0u64; 4];
+    let mut speler_maskers = [[0u64; 4]; 6];
+    for (c, &steen) in game.stones().iter().enumerate() {
+        if let Some(p) = steen {
+            let w = c >> 6;
+            let bit = 1u64 << (c & 63);
+            bezet[w] |= bit;
+            speler_maskers[p][w] |= bit;
+        }
+    }
+    let prog = voortgang(game);
+    let mut moves = Vec::with_capacity(64);
+    for_each_move(
+        board,
+        prog,
+        &mut bezet,
+        &speler_maskers[me],
+        game.goal_mask(me),
+        me,
+        |m| moves.push(m),
+    );
     if moves.is_empty() {
         return None;
     }
@@ -205,7 +287,7 @@ pub fn choose_move(game: &Game, level: Level, rng: &mut Rng) -> Option<(usize, u
             best?
         }
         Level::Normal => *moves.iter().max_by(|a, b| a.score.total_cmp(&b.score))?,
-        Level::Hard => hard(game, &prog, &stones, me, &mut moves),
+        Level::Hard => hard(game, prog, &bezet, &speler_maskers, me, &mut moves),
     };
     Some((chosen.from, chosen.to))
 }
@@ -215,32 +297,62 @@ pub fn choose_move(game: &Game, level: Level, rng: &mut Rng) -> Option<(usize, u
 fn hard(
     game: &Game,
     prog: &Progress,
-    stones: &[Option<usize>],
+    bezet: &[u64; 4],
+    speler_maskers: &[[u64; 4]; 6],
     me: usize,
     moves: &mut [Move],
 ) -> Move {
     const CANDIDATES: usize = 16;
+    let board = game.board();
     moves.sort_by(|a, b| b.score.total_cmp(&a.score));
-    let others: Vec<usize> = (1..game.player_count())
-        .map(|i| (me + i) % game.player_count())
-        .filter(|&p| game.player_state(p) == Some(PlayerState::Playing))
-        .collect();
+    let mut others = [0usize; 6];
+    let mut other_count = 0usize;
+    let n = game.player_count();
+    for i in 1..n {
+        let p = (me + i) % n;
+        if game.player_state(p) == Some(PlayerState::Playing) {
+            others[other_count] = p;
+            other_count += 1;
+        }
+    }
     let mut best = moves[0];
     let mut best_value = f64::NEG_INFINITY;
+    let me_goal = game.goal_mask(me);
     for &m in moves.iter().take(CANDIDATES) {
-        let mut s = stones.to_vec();
-        apply(&mut s, &m, me);
+        let mut b = *bezet;
+        let mut sm = *speler_maskers;
+        apply_bitsets(&mut b, &mut sm[me], m);
         let mut value = m.score;
-        for &o in &others {
-            let replies = moves_for(game, prog, &s, o);
-            if let Some(r) = replies.iter().max_by(|a, b| a.score.total_cmp(&b.score)) {
+        for &o in &others[..other_count] {
+            let mut best_reply: Option<Move> = None;
+            for_each_move(
+                board,
+                prog,
+                &mut b,
+                &sm[o],
+                game.goal_mask(o),
+                o,
+                |cand| {
+                    if best_reply
+                        .is_none_or(|r| cand.score.total_cmp(&r.score) != Ordering::Less)
+                    {
+                        best_reply = Some(cand);
+                    }
+                },
+            );
+            if let Some(r) = best_reply {
                 value -= 0.3 * r.score.max(0.0);
-                apply(&mut s, r, o);
+                apply_bitsets(&mut b, &mut sm[o], r);
             }
         }
-        let next = moves_for(game, prog, &s, me);
-        if !next.is_empty() {
-            value += 0.5 * best_score(&next).max(0.0);
+        let mut best_next = f64::NEG_INFINITY;
+        let mut has_next = false;
+        for_each_move(board, prog, &mut b, &sm[me], me_goal, me, |cand| {
+            best_next = best_next.max(cand.score);
+            has_next = true;
+        });
+        if has_next {
+            value += 0.5 * best_next.max(0.0);
         }
         if value > best_value {
             best_value = value;

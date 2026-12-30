@@ -1,6 +1,6 @@
 //! Een Potje: stand, beurten, Zetten, opgeven en winst.
 
-use crate::board::Board;
+use crate::board::{Board, GEEN_BUUR};
 use std::fmt;
 
 /// Wat een Speler op dit moment doet.
@@ -124,10 +124,23 @@ impl Game {
         self.stones.get(cell).copied().flatten()
     }
 
+    /// Alle vakken met hun huidige Steen (voor intern gebruik door de Computerspeler).
+    #[inline]
+    pub(crate) fn stones(&self) -> &[Option<usize>] {
+        &self.stones
+    }
+
     /// De vakken van het doel van een Speler.
     pub fn goal_cells(&self, player: usize) -> &[usize] {
         let point = self.board.opposite_point(self.start_points[player]);
         self.board.point(point)
+    }
+
+    /// Bitmasker van het doel van een Speler.
+    #[inline]
+    pub(crate) fn goal_mask(&self, player: usize) -> &[u64; 4] {
+        let point = self.board.opposite_point(self.start_points[player]);
+        self.board.point_mask(point)
     }
 
     /// De vakken waar een Speler begon.
@@ -201,7 +214,8 @@ impl Game {
         if self.stones[from] != Some(self.current) {
             return Err(MoveError::NotYourStone);
         }
-        if !self.destinations(from).contains(&to) {
+        let bestemmingen = destinations_bitset(&self.board, &self.stones, from);
+        if (bestemmingen[to >> 6] >> (to & 63)) & 1 == 0 {
             return Err(MoveError::InvalidDestination);
         }
         self.stones[from] = None;
@@ -336,14 +350,21 @@ impl Game {
     /// Kijkt of het Potje is afgelopen. Geeft de beurt door als `advance` waar is
     /// of als de Speler aan de beurt niet meer meespeelt.
     fn after_turn(&mut self, advance: bool) {
-        let playing: Vec<usize> = (0..self.state.len())
-            .filter(|&p| self.state[p] == PlayerState::Playing)
-            .collect();
-        if playing.len() <= 1 {
+        let mut aantal_spelend = 0usize;
+        let mut laatste_spelend = 0usize;
+        for (p, &status) in self.state.iter().enumerate() {
+            if status == PlayerState::Playing {
+                aantal_spelend += 1;
+                laatste_spelend = p;
+            }
+        }
+        if aantal_spelend <= 1 {
             self.over = true;
             // De laatste Speler die overblijft staat achteraan, of als winnaar
             // als niemand de doelpunt haalde.
-            self.ranking.extend(playing);
+            if aantal_spelend == 1 {
+                self.ranking.push(laatste_spelend);
+            }
             return;
         }
         if advance || self.state[self.current] != PlayerState::Playing {
@@ -362,39 +383,149 @@ fn step_destinations_on(board: &Board, stones: &[Option<usize>], cell: usize) ->
     if stones.get(cell).copied().flatten().is_none() {
         return Vec::new();
     }
-    let mut result: Vec<usize> = (0..board.directions())
-        .filter_map(|dir| board.neighbor(cell, dir))
-        .filter(|&n| stones[n].is_none())
-        .collect();
-    result.sort_unstable();
-    result.dedup();
+    let mut masker = [0u64; 4];
+    let buren = board.buren(cell);
+    for &n in &buren[..board.directions()] {
+        if n != GEEN_BUUR {
+            let nu = n as usize;
+            if stones[nu].is_none() {
+                masker[nu >> 6] |= 1u64 << (nu & 63);
+            }
+        }
+    }
+    bitset_naar_vec(masker)
+}
+
+/// Zet een bitset over maximaal 256 vakken om in een gesorteerde lijst vaknummers.
+#[inline]
+fn bitset_naar_vec(bits: [u64; 4]) -> Vec<usize> {
+    let aantal = (bits[0].count_ones()
+        + bits[1].count_ones()
+        + bits[2].count_ones()
+        + bits[3].count_ones()) as usize;
+    let mut result = Vec::with_capacity(aantal);
+    for (wi, &woord) in bits.iter().enumerate() {
+        let mut w = woord;
+        let basis = wi << 6;
+        while w != 0 {
+            let tz = w.trailing_zeros() as usize;
+            result.push(basis + tz);
+            w &= w - 1;
+        }
+    }
     result
+}
+
+/// De vakken waar de steen op `cell` heen kan, als bitset over `0..256` (zonder heap-allocatie).
+/// `bezet` heeft bit `v` gezet voor elk bezet vak (inclusief `cell` zelf).
+#[inline]
+pub(crate) fn destinations_bitset_bezet(
+    board: &Board,
+    bezet: &[u64; 4],
+    cell: usize,
+) -> [u64; 4] {
+    if (bezet[cell >> 6] >> (cell & 63)) & 1 == 0 {
+        return [0; 4];
+    }
+    let dirs = board.directions();
+    let mut result = [0u64; 4];
+    let buren_start = board.buren(cell);
+    for &n in &buren_start[..dirs] {
+        if n != GEEN_BUUR {
+            let nu = n as usize;
+            if (bezet[nu >> 6] >> (nu & 63)) & 1 == 0 {
+                result[nu >> 6] |= 1u64 << (nu & 63);
+            }
+        }
+    }
+    // Sprongen: een keten, waarbij geen vak twee keer wordt bezocht.
+    // Het startvak telt als bezocht, en `over != cell` voorkomt springen over zichzelf.
+    let mut visited = [0u64; 4];
+    visited[cell >> 6] |= 1u64 << (cell & 63);
+    let mut stack = [0u16; 256];
+    stack[0] = cell as u16;
+    let mut top = 1usize;
+    while top > 0 {
+        top -= 1;
+        let at = stack[top] as usize;
+        let buren = board.buren(at);
+        for d in 0..dirs {
+            let over = buren[d];
+            if over == GEEN_BUUR {
+                continue;
+            }
+            let over_u = over as usize;
+            if over_u == cell || (bezet[over_u >> 6] >> (over_u & 63)) & 1 == 0 {
+                continue;
+            }
+            let land = board.buren(over_u)[d];
+            if land == GEEN_BUUR {
+                continue;
+            }
+            let land_u = land as usize;
+            if (bezet[land_u >> 6] >> (land_u & 63)) & 1 != 0 {
+                continue;
+            }
+            let w = land_u >> 6;
+            let bit = 1u64 << (land_u & 63);
+            if visited[w] & bit == 0 {
+                visited[w] |= bit;
+                result[w] |= bit;
+                stack[top] = land;
+                top += 1;
+            }
+        }
+    }
+    result
+}
+
+/// De vakken waar de steen op `cell` heen kan, als bitset over `0..256` (zonder heap-allocatie).
+pub(crate) fn destinations_bitset(
+    board: &Board,
+    stones: &[Option<usize>],
+    cell: usize,
+) -> [u64; 4] {
+    if stones.get(cell).copied().flatten().is_none() {
+        return [0; 4];
+    }
+    let mut bezet = [0u64; 4];
+    for (i, s) in stones.iter().enumerate() {
+        if s.is_some() {
+            bezet[i >> 6] |= 1u64 << (i & 63);
+        }
+    }
+    destinations_bitset_bezet(board, &bezet, cell)
 }
 
 /// De vakken waar de steen op `cell` heen kan, gegeven een bord en een stand.
 /// Gedeeld met de Computerspeler, die zo Zetten kan proberen zonder een Potje te kopiëren.
 pub(crate) fn destinations_on(board: &Board, stones: &[Option<usize>], cell: usize) -> Vec<usize> {
-    if stones.get(cell).copied().flatten().is_none() {
-        return Vec::new();
+    bitset_naar_vec(destinations_bitset(board, stones, cell))
+}
+
+/// Kan de steen op `cell` minstens één Stap of Sprong doen op een bezettingsbitset? O(1), zonder heap-allocatie.
+#[inline]
+pub(crate) fn can_move(board: &Board, bezet: &[u64; 4], cell: usize) -> bool {
+    if (bezet[cell >> 6] >> (cell & 63)) & 1 == 0 {
+        return false;
     }
-    let mut result = step_destinations_on(board, stones, cell);
-    // Sprongen: een keten, waarbij geen vak twee keer wordt bezocht.
-    // Het startvak telt als bezocht.
-    let mut visited = vec![false; board.len()];
-    visited[cell] = true;
-    let mut stack = vec![cell];
-    while let Some(at) = stack.pop() {
-        for land in jumps(board, stones, cell, at) {
-            if !visited[land] {
-                visited[land] = true;
-                result.push(land);
-                stack.push(land);
-            }
+    let dirs = board.directions();
+    let buren = board.buren(cell);
+    for d in 0..dirs {
+        let over = buren[d];
+        if over == GEEN_BUUR {
+            continue;
+        }
+        let over_u = over as usize;
+        if (bezet[over_u >> 6] >> (over_u & 63)) & 1 == 0 {
+            return true;
+        }
+        let land = board.buren(over_u)[d];
+        if land != GEEN_BUUR && (bezet[(land as usize) >> 6] >> (land & 63)) & 1 == 0 {
+            return true;
         }
     }
-    result.sort_unstable();
-    result.dedup();
-    result
+    false
 }
 
 /// De vakken waar een steen die op `start` begon vanaf `at` met één Sprong kan landen.
@@ -940,5 +1071,43 @@ mod tests {
         for kapot in ["", "2|0|0|pp||", &tekst.replacen("1|0|", "1|5|", 1), &tekst.replace('1', "7")] {
             assert!(Game::from_snapshot(Board::star(), 2, kapot).is_none(), "{kapot}");
         }
+    }
+
+    #[test]
+    fn can_move_komt_overeen_met_bestemmingen() {
+        // Sterbord en Vierkant bord: elke steen in beginstand, na een paar zetten, en opgesloten in een hoek.
+        for game in [Game::new_star(6).unwrap(), Game::new_square(4).unwrap()] {
+            let mut bezet = [0u64; 4];
+            for (i, s) in game.stones.iter().enumerate() {
+                if s.is_some() {
+                    bezet[i >> 6] |= 1u64 << (i & 63);
+                }
+            }
+            for c in 0..game.board.len() {
+                assert_eq!(
+                    can_move(&game.board, &bezet, c),
+                    !destinations_on(&game.board, &game.stones, c).is_empty(),
+                    "vak {c}"
+                );
+            }
+        }
+        // Een steen opgesloten in de hoek van het Vierkant bord: geen stap en geen sprong mogelijk.
+        let mut game = square_empty(2);
+        for c in [0, 1, 2, 16, 17, 18, 32, 33, 34] {
+            game.stones[c] = Some(0);
+        }
+        let mut bezet = [0u64; 4];
+        for (i, s) in game.stones.iter().enumerate() {
+            if s.is_some() {
+                bezet[i >> 6] |= 1u64 << (i & 63);
+            }
+        }
+        assert!(!can_move(&game.board, &bezet, 0));
+        assert!(destinations_on(&game.board, &game.stones, 0).is_empty());
+        // Maak één landingsvak vrij zodat alleen een Sprong over (1,1) naar (2,2) kan.
+        game.stones[34] = None;
+        bezet[34 >> 6] &= !(1u64 << (34 & 63));
+        assert!(can_move(&game.board, &bezet, 0));
+        assert_eq!(destinations_on(&game.board, &game.stones, 0), vec![34]);
     }
 }
